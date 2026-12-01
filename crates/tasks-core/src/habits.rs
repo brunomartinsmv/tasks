@@ -158,8 +158,78 @@ impl TaskStore {
 
     pub fn purge_habit(&self, id: &str) -> DomainResult<()> {
         self.with_immediate_tx(|| {
-            self.conn
-                .execute("DELETE FROM habits WHERE id = ?1", params![id])?;
+            let changed = self.conn.execute(
+                "DELETE FROM habits WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+            )?;
+            if changed == 0 {
+                return Err(DomainError::Conflict(format!(
+                    "Hábito {id} não está na Lixeira (pode ter sido restaurado)"
+                )));
+            }
+            self.bump_revision()?;
+            Ok(())
+        })
+    }
+
+    pub fn list_deleted_habit_checkins(&self) -> DomainResult<Vec<HabitCheckin>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, habit_id, date, status, value, notes, updated_at
+             FROM habit_checkins WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_checkin)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn restore_habit_checkin(&self, id: &str) -> DomainResult<HabitCheckin> {
+        self.with_immediate_tx(|| {
+            let habit_id: String = self
+                .conn
+                .query_row(
+                    "SELECT habit_id FROM habit_checkins WHERE id = ?1 AND deleted_at IS NOT NULL",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| DomainError::NotFound(format!("Check-in {id}")))?;
+            let habit = self.get_habit(&habit_id)?;
+            if habit.deleted_at.is_some() {
+                return Err(DomainError::Conflict(
+                    "Restaure o Hábito antes de restaurar este Check-in".into(),
+                ));
+            }
+            let now = Utc::now().to_rfc3339();
+            self.conn.execute(
+                "UPDATE habit_checkins SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )?;
+            self.bump_revision()?;
+            Ok(())
+        })?;
+        self.conn
+            .query_row(
+                "SELECT id, habit_id, date, status, value, notes, updated_at
+                 FROM habit_checkins WHERE id = ?1 AND deleted_at IS NULL",
+                params![id],
+                row_to_checkin,
+            )
+            .optional()?
+            .ok_or_else(|| DomainError::NotFound(format!("Check-in {id}")))
+    }
+
+    pub fn purge_habit_checkin(&self, id: &str) -> DomainResult<()> {
+        self.with_immediate_tx(|| {
+            let changed = self.conn.execute(
+                "DELETE FROM habit_checkins WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+            )?;
+            if changed == 0 {
+                return Err(DomainError::Conflict(format!(
+                    "Check-in {id} não está na Lixeira (pode ter sido restaurado)"
+                )));
+            }
             self.bump_revision()?;
             Ok(())
         })
@@ -289,12 +359,12 @@ impl TaskStore {
             .unwrap_or_else(|| existing.as_ref().map(|c| c.notes.clone()).unwrap_or_default());
         let now = Utc::now();
 
-        let id = existing
+        let candidate_id = existing
             .as_ref()
             .map(|c| c.id.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        self.conn.execute(
+        let persisted_id: String = self.conn.query_row(
             "INSERT INTO habit_checkins (id, habit_id, date, status, value, notes, updated_at, deleted_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)
              ON CONFLICT(habit_id, date) DO UPDATE SET
@@ -302,9 +372,10 @@ impl TaskStore {
                value = excluded.value,
                notes = excluded.notes,
                updated_at = excluded.updated_at,
-               deleted_at = NULL",
+               deleted_at = NULL
+             RETURNING id",
             params![
-                id,
+                candidate_id,
                 habit.id,
                 date_str,
                 status.as_str(),
@@ -312,11 +383,12 @@ impl TaskStore {
                 notes,
                 now.to_rfc3339(),
             ],
+            |r| r.get(0),
         )?;
         self.bump_revision()?;
 
         Ok(HabitCheckin {
-            id,
+            id: persisted_id,
             habit_id: habit.id,
             date,
             status,
@@ -563,6 +635,9 @@ fn compute_daily_streaks(
     by_date: &HashMap<NaiveDate, &HabitCheckin>,
     today: NaiveDate,
 ) -> (usize, usize) {
+    let Some(&earliest) = by_date.keys().min() else {
+        return (0, 0);
+    };
     // If today is scheduled and not yet Done or Skipped (e.g., None or Partial),
     // start walking backwards from yesterday so partial progress today never breaks the streak.
     let mut current = 0usize;
@@ -575,7 +650,7 @@ fn compute_daily_streaks(
     {
         cursor -= Duration::days(1);
     }
-    for _ in 0..3660 {
+    while cursor >= earliest {
         if !is_scheduled_on(freq, cursor) {
             cursor -= Duration::days(1);
             continue;
@@ -592,9 +667,6 @@ fn compute_daily_streaks(
         }
     }
 
-    let Some(&earliest) = by_date.keys().min() else {
-        return (current, current);
-    };
     let mut best = current;
     let mut run = 0usize;
     let mut d = earliest;
@@ -621,7 +693,11 @@ fn compute_weekly_streaks(
     target: usize,
     today: NaiveDate,
 ) -> (usize, usize) {
+    let Some(&earliest) = by_date.keys().min() else {
+        return (0, 0);
+    };
     let this_monday = week_start_monday(today);
+    let earliest_monday = week_start_monday(earliest);
     let count_week = |monday: NaiveDate| -> usize {
         (0..7)
             .filter(|o| {
@@ -638,7 +714,7 @@ fn compute_weekly_streaks(
         current += 1;
     }
     wk -= Duration::days(7);
-    for _ in 0..520 {
+    while wk >= earliest_monday {
         if count_week(wk) >= target {
             current += 1;
             wk -= Duration::days(7);
@@ -647,12 +723,9 @@ fn compute_weekly_streaks(
         }
     }
 
-    let Some(&earliest) = by_date.keys().min() else {
-        return (current, current);
-    };
     let mut best = current;
     let mut run = 0usize;
-    let mut w = week_start_monday(earliest);
+    let mut w = earliest_monday;
     while w <= this_monday {
         if count_week(w) >= target {
             run += 1;
@@ -843,5 +916,48 @@ mod tests {
             today,
         );
         assert!(del.is_err());
+    }
+
+    #[test]
+    fn recreating_cleared_checkin_returns_persisted_database_id() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let h = store
+            .create_habit(CreateHabitInput {
+                name: "Água".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let first = store
+            .checkin_habit(
+                CheckinHabitInput {
+                    habit_id: h.id.clone(),
+                    date: Some(today),
+                    status: Some(CheckinStatus::Done),
+                    value: None,
+                    delta: None,
+                    notes: None,
+                },
+                today,
+            )
+            .unwrap();
+        store.clear_habit_checkin(&h.id, today).unwrap();
+        let second = store
+            .checkin_habit(
+                CheckinHabitInput {
+                    habit_id: h.id.clone(),
+                    date: Some(today),
+                    status: Some(CheckinStatus::Done),
+                    value: None,
+                    delta: None,
+                    notes: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert_eq!(second.id, first.id);
+        let fetched = store.get_habit_checkin(&h.id, today).unwrap().unwrap();
+        assert_eq!(fetched.id, second.id);
     }
 }

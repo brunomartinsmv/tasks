@@ -89,6 +89,12 @@ export const api = {
       id: id ?? null,
       includeCompleted: includeCompleted ?? false,
     }),
+  listOpenTasks: () =>
+    call<Task[]>("list_tasks_by_view", {
+      view: "open",
+      id: null,
+      includeCompleted: false,
+    }),
   getEisenhower: () => call<EisenhowerMatrix>("get_eisenhower"),
   listTrash: () => call<TrashBundle>("list_trash"),
 
@@ -135,10 +141,15 @@ export const api = {
     call<ChecklistItem>("toggle_checklist_item", { itemId }),
   deleteChecklistItem: (itemId: string) =>
     call<void>("delete_checklist_item", { itemId }),
+  restoreChecklistItem: (itemId: string) =>
+    call<ChecklistItem>("restore_checklist_item", { itemId }),
+  purgeChecklistItem: (itemId: string) =>
+    call<void>("purge_checklist_item", { itemId }),
 
   createArea: (name: string) => call<Area>("create_area", { name }),
   softDeleteArea: (id: string) => call<void>("soft_delete_area", { id }),
   restoreArea: (id: string) => call<Area>("restore_area", { id }),
+  purgeArea: (id: string) => call<void>("purge_area", { id }),
 
   createProject: (input: {
     name: string;
@@ -146,15 +157,32 @@ export const api = {
     area_id?: string | null;
     parent_project_id?: string | null;
     deadline?: string | null;
+    schedule_state?: "anytime" | "someday";
+    tag_names?: string[];
   }) => call<Project>("create_project", { input }),
+  updateProject: (
+    id: string,
+    input: {
+      name?: string;
+      notes?: string;
+      area_id?: string | null;
+      parent_project_id?: string | null;
+      deadline?: string | null;
+      schedule_state?: "anytime" | "someday";
+      tag_names?: string[];
+    },
+  ) => call<Project>("update_project", { id, input }),
   completeProject: (id: string, completeChildren: boolean) =>
     call<Project>("complete_project", { id, completeChildren }),
   softDeleteProject: (id: string) => call<void>("soft_delete_project", { id }),
   restoreProject: (id: string) => call<Project>("restore_project", { id }),
+  purgeProject: (id: string) => call<void>("purge_project", { id }),
 
   createSection: (projectId: string, name: string) =>
     call<Section>("create_section", { projectId, name }),
   softDeleteSection: (id: string) => call<void>("soft_delete_section", { id }),
+  restoreSection: (id: string) => call<Section>("restore_section", { id }),
+  purgeSection: (id: string) => call<void>("purge_section", { id }),
 
   // Phase 2: Habits
   listHabits: (includeArchived = false) =>
@@ -190,6 +218,8 @@ export const api = {
   softDeleteHabit: (id: string) => call<void>("soft_delete_habit", { id }),
   restoreHabit: (id: string) => call<Habit>("restore_habit", { id }),
   purgeHabit: (id: string) => call<void>("purge_habit", { id }),
+  restoreHabitCheckin: (id: string) => call<HabitCheckin>("restore_habit_checkin", { id }),
+  purgeHabitCheckin: (id: string) => call<void>("purge_habit_checkin", { id }),
 
   // Phase 2: Focus
   getFocusOverview: () => call<FocusOverview>("get_focus_overview"),

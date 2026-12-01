@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use uuid::Uuid;
 
@@ -9,9 +9,9 @@ use crate::db;
 use crate::error::{DomainError, DomainResult};
 use crate::model::{
     Area, CheckinStatus, ChecklistItem, CompleteTaskResult, CreateProjectInput, CreateTaskInput,
-    EisenhowerMatrix, Priority, Project, ProjectStatus, RecurrenceRule, ScheduleState, Section,
-    SidebarCounts, StructureSummary, Tag, Task, TaskStatus, TimeBlock, TodayView, TrashBundle,
-    UpdateProjectInput, UpdateTaskInput,
+    EisenhowerMatrix, Priority, Project, ProjectScheduleState, ProjectStatus, RecurrenceRule,
+    ScheduleState, Section, SidebarCounts, StructureSummary, Tag, Task, TaskStatus, TimeBlock,
+    TodayView, TrashBundle, UpdateProjectInput, UpdateTaskInput,
 };
 use crate::recurrence::next_occurrence_date;
 
@@ -19,6 +19,63 @@ const ACTIVE_CONTAINER_FILTER: &str = "
   AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE deleted_at IS NULL))
   AND (area_id IS NULL OR area_id IN (SELECT id FROM areas WHERE deleted_at IS NULL))
 ";
+
+const NON_SOMEDAY_PROJECT_FILTER: &str = "
+  AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE deleted_at IS NULL AND schedule_state != 'someday'))
+";
+
+struct TxGuard<'a> {
+    conn: &'a Connection,
+    savepoint: Option<String>,
+    active: bool,
+}
+
+impl<'a> TxGuard<'a> {
+    fn begin(conn: &'a Connection) -> DomainResult<Self> {
+        if !conn.is_autocommit() {
+            let sp = format!("sp_{}", Uuid::new_v4().simple());
+            conn.execute_batch(&format!("SAVEPOINT {sp};"))?;
+            Ok(Self {
+                conn,
+                savepoint: Some(sp),
+                active: true,
+            })
+        } else {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            Ok(Self {
+                conn,
+                savepoint: None,
+                active: true,
+            })
+        }
+    }
+
+    fn commit(mut self) -> DomainResult<()> {
+        if let Some(ref sp) = self.savepoint {
+            self.conn.execute_batch(&format!("RELEASE SAVEPOINT {sp};"))?;
+        } else {
+            self.conn.execute_batch("COMMIT;")?;
+        }
+        self.active = false;
+        Ok(())
+    }
+}
+
+impl Drop for TxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(ref sp) = self.savepoint {
+            let _ = self
+                .conn
+                .execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"));
+        } else {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+        self.active = false;
+    }
+}
 
 pub struct TaskStore {
     pub(crate) conn: Connection,
@@ -40,39 +97,15 @@ impl TaskStore {
         Ok(Self { conn })
     }
 
-    /// Executes `f` inside an atomic SQLite `BEGIN IMMEDIATE` transaction (or `SAVEPOINT` if nested).
+    /// Executes `f` inside an unwind-safe atomic SQLite `BEGIN IMMEDIATE` transaction (or `SAVEPOINT` if nested).
     pub(crate) fn with_immediate_tx<T, F>(&self, f: F) -> DomainResult<T>
     where
         F: FnOnce() -> DomainResult<T>,
     {
-        if !self.conn.is_autocommit() {
-            let sp = format!("sp_{}", Uuid::new_v4().simple());
-            self.conn.execute_batch(&format!("SAVEPOINT {sp};"))?;
-            match f() {
-                Ok(val) => {
-                    self.conn.execute_batch(&format!("RELEASE SAVEPOINT {sp};"))?;
-                    Ok(val)
-                }
-                Err(err) => {
-                    let _ = self
-                        .conn
-                        .execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"));
-                    Err(err)
-                }
-            }
-        } else {
-            self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-            match f() {
-                Ok(val) => {
-                    self.conn.execute_batch("COMMIT;")?;
-                    Ok(val)
-                }
-                Err(err) => {
-                    let _ = self.conn.execute_batch("ROLLBACK;");
-                    Err(err)
-                }
-            }
-        }
+        let guard = TxGuard::begin(&self.conn)?;
+        let val = f()?;
+        guard.commit()?;
+        Ok(val)
     }
 
     /// Detects writes performed by external processes (such as `tasks-mcp`) over SQLite WAL.
@@ -247,8 +280,15 @@ impl TaskStore {
 
     pub fn purge_area(&self, id: &str) -> DomainResult<()> {
         self.with_immediate_tx(|| {
-            self.conn
-                .execute("DELETE FROM areas WHERE id = ?1", params![id])?;
+            let changed = self.conn.execute(
+                "DELETE FROM areas WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+            )?;
+            if changed == 0 {
+                return Err(DomainError::Conflict(format!(
+                    "Área {id} não está na Lixeira (pode ter sido restaurada)"
+                )));
+            }
             self.bump_revision()?;
             Ok(())
         })
@@ -290,14 +330,15 @@ impl TaskStore {
 
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
+        let schedule_state = input.schedule_state.unwrap_or_default();
 
         self.with_immediate_tx(|| {
             let (area_id, parent_project_id) =
                 self.validate_project_parent(None, input.area_id, input.parent_project_id)?;
             let position = self.next_position("projects")?;
             self.conn.execute(
-                "INSERT INTO projects (id, name, notes, area_id, parent_project_id, deadline, status, position, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9)",
+                "INSERT INTO projects (id, name, notes, area_id, parent_project_id, deadline, status, schedule_state, position, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9, ?10)",
                 params![
                     id,
                     name,
@@ -305,11 +346,15 @@ impl TaskStore {
                     area_id,
                     parent_project_id,
                     input.deadline.map(|d| d.format("%Y-%m-%d").to_string()),
+                    schedule_state.as_str(),
                     position,
                     now.to_rfc3339(),
                     now.to_rfc3339(),
                 ],
             )?;
+            if !input.tag_names.is_empty() {
+                self.set_project_tags(&id, &input.tag_names)?;
+            }
             self.bump_revision()?;
             Ok(())
         })?;
@@ -336,6 +381,7 @@ impl TaskStore {
                 Some(d) => d,
                 None => existing.deadline,
             };
+            let schedule_state = input.schedule_state.unwrap_or(existing.schedule_state);
 
             let area_changed = input.area_id.is_some();
             let parent_changed = input.parent_project_id.is_some();
@@ -357,18 +403,22 @@ impl TaskStore {
             let now = Utc::now();
             self.conn.execute(
                 "UPDATE projects
-                 SET name = ?1, notes = ?2, area_id = ?3, parent_project_id = ?4, deadline = ?5, updated_at = ?6
-                 WHERE id = ?7",
+                 SET name = ?1, notes = ?2, area_id = ?3, parent_project_id = ?4, deadline = ?5, schedule_state = ?6, updated_at = ?7
+                 WHERE id = ?8",
                 params![
                     name,
                     notes,
                     area_id,
                     parent_project_id,
                     deadline.map(|d| d.format("%Y-%m-%d").to_string()),
+                    schedule_state.as_str(),
                     now.to_rfc3339(),
                     id,
                 ],
             )?;
+            if let Some(ref tag_names) = input.tag_names {
+                self.set_project_tags(id, tag_names)?;
+            }
             self.bump_revision()?;
             Ok(())
         })?;
@@ -376,6 +426,15 @@ impl TaskStore {
     }
 
     pub fn complete_project(&self, id: &str, complete_children: bool) -> DomainResult<Project> {
+        self.complete_project_at(id, complete_children, Local::now().date_naive())
+    }
+
+    pub fn complete_project_at(
+        &self,
+        id: &str,
+        complete_children: bool,
+        today: NaiveDate,
+    ) -> DomainResult<Project> {
         self.with_immediate_tx(|| {
             let proj = self.get_project(id)?;
             if proj.deleted_at.is_some() {
@@ -394,12 +453,22 @@ impl TaskStore {
                      WHERE parent_project_id = ?2 AND deleted_at IS NULL AND status = 'active'",
                     params![now, id],
                 )?;
-                self.conn.execute(
-                    "UPDATE tasks SET status = 'completed', completed_at = ?1, updated_at = ?1
-                     WHERE deleted_at IS NULL AND status = 'open'
-                     AND (project_id = ?2 OR project_id IN (SELECT id FROM projects WHERE parent_project_id = ?2))",
-                    params![now, id],
-                )?;
+
+                // Complete open tasks one by one inside the transaction so recurring tasks keep their
+                // series alive as detached occurrences (preserving the finished project's area if any).
+                let open_task_ids: Vec<String> = {
+                    let mut stmt = self.conn.prepare(
+                        "SELECT id FROM tasks
+                         WHERE deleted_at IS NULL AND status = 'open'
+                           AND (project_id = ?1 OR project_id IN (SELECT id FROM projects WHERE parent_project_id = ?1))",
+                    )?;
+                    stmt.query_map(params![id], |r| r.get(0))?
+                        .collect::<Result<Vec<String>, _>>()?
+                };
+                let fallback_area = proj.area_id.clone();
+                for tid in open_task_ids {
+                    self.complete_task_inner(&tid, today, true, fallback_area.clone())?;
+                }
             }
 
             if changed == 1 {
@@ -528,8 +597,15 @@ impl TaskStore {
 
     pub fn purge_project(&self, id: &str) -> DomainResult<()> {
         self.with_immediate_tx(|| {
-            self.conn
-                .execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+            let changed = self.conn.execute(
+                "DELETE FROM projects WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+            )?;
+            if changed == 0 {
+                return Err(DomainError::Conflict(format!(
+                    "Projeto {id} não está na Lixeira (pode ter sido restaurado)"
+                )));
+            }
             self.bump_revision()?;
             Ok(())
         })
@@ -539,7 +615,7 @@ impl TaskStore {
         let mut project = self
             .conn
             .query_row(
-                "SELECT id, name, notes, area_id, parent_project_id, deadline, status, position, created_at, updated_at, completed_at, deleted_at
+                "SELECT id, name, notes, area_id, parent_project_id, deadline, status, schedule_state, position, created_at, updated_at, completed_at, deleted_at
                  FROM projects WHERE id = ?1",
                 params![id],
                 row_to_project,
@@ -547,6 +623,7 @@ impl TaskStore {
             .optional()?
             .ok_or_else(|| DomainError::NotFound(format!("Projeto {id}")))?;
 
+        self.hydrate_projects(std::slice::from_mut(&mut project))?;
         let (done, total) = self.compute_project_progress(&project.id)?;
         project.progress_done = done;
         project.progress_total = total;
@@ -555,14 +632,14 @@ impl TaskStore {
 
     pub fn list_projects(&self, include_completed: bool) -> DomainResult<Vec<Project>> {
         let sql = if include_completed {
-            "SELECT id, name, notes, area_id, parent_project_id, deadline, status, position, created_at, updated_at, completed_at, deleted_at
+            "SELECT id, name, notes, area_id, parent_project_id, deadline, status, schedule_state, position, created_at, updated_at, completed_at, deleted_at
              FROM projects
              WHERE deleted_at IS NULL
                AND (area_id IS NULL OR area_id IN (SELECT id FROM areas WHERE deleted_at IS NULL))
                AND (parent_project_id IS NULL OR parent_project_id IN (SELECT id FROM projects WHERE deleted_at IS NULL))
              ORDER BY position ASC, created_at ASC"
         } else {
-            "SELECT id, name, notes, area_id, parent_project_id, deadline, status, position, created_at, updated_at, completed_at, deleted_at
+            "SELECT id, name, notes, area_id, parent_project_id, deadline, status, schedule_state, position, created_at, updated_at, completed_at, deleted_at
              FROM projects
              WHERE deleted_at IS NULL AND status = 'active'
                AND (area_id IS NULL OR area_id IN (SELECT id FROM areas WHERE deleted_at IS NULL))
@@ -575,6 +652,7 @@ impl TaskStore {
             .query_map([], row_to_project)?
             .collect::<Result<Vec<_>, _>>()?;
 
+        self.hydrate_projects(&mut projects)?;
         let progress_map = self.compute_all_project_progress()?;
         for project in &mut projects {
             if let Some(&(done, total)) = progress_map.get(&project.id) {
@@ -762,16 +840,53 @@ impl TaskStore {
         self.with_immediate_tx(|| {
             let now = Utc::now().to_rfc3339();
             let changed = self.conn.execute(
-                "UPDATE sections SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                "UPDATE sections SET deleted_at = ?1, deleted_batch_id = NULL, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
                 params![now, id],
             )?;
             if changed == 0 {
                 return Err(DomainError::NotFound(format!("Seção {id}")));
             }
+            // Keep `tasks.section_id` intact while the section is in Trash so restoring the section
+            // restores task grouping; permanent purge clears `tasks.section_id` via ON DELETE SET NULL.
+            self.bump_revision()?;
+            Ok(())
+        })
+    }
+
+    pub fn restore_section(&self, id: &str) -> DomainResult<Section> {
+        self.with_immediate_tx(|| {
+            let section = self.get_section(id)?;
+            if section.deleted_at.is_none() {
+                return Ok(());
+            }
+            let project = self.get_project(&section.project_id)?;
+            if project.deleted_at.is_some() {
+                return Err(DomainError::Conflict(
+                    "Restaure o Projeto antes de restaurar esta Seção".into(),
+                ));
+            }
+            let now = Utc::now().to_rfc3339();
             self.conn.execute(
-                "UPDATE tasks SET section_id = NULL, updated_at = ?1 WHERE section_id = ?2",
+                "UPDATE sections SET deleted_at = NULL, deleted_batch_id = NULL, updated_at = ?1 WHERE id = ?2",
                 params![now, id],
             )?;
+            self.bump_revision()?;
+            Ok(())
+        })?;
+        self.get_section(id)
+    }
+
+    pub fn purge_section(&self, id: &str) -> DomainResult<()> {
+        self.with_immediate_tx(|| {
+            let changed = self.conn.execute(
+                "DELETE FROM sections WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+            )?;
+            if changed == 0 {
+                return Err(DomainError::Conflict(format!(
+                    "Seção {id} não está na Lixeira (pode ter sido restaurada)"
+                )));
+            }
             self.bump_revision()?;
             Ok(())
         })
@@ -1126,7 +1241,7 @@ impl TaskStore {
         self.get_task(id)
     }
 
-    /// Idempotent completion: only transitions `open -> completed` and spawns at most one next occurrence.
+    /// Idempotent completion: only transitions `open -> completed` and spawns (or restores from Trash) at most one next occurrence.
     pub fn complete_task(
         &self,
         id: &str,
@@ -1135,52 +1250,105 @@ impl TaskStore {
         let mut next_occurrence = None;
 
         self.with_immediate_tx(|| {
-            let task = self.get_task(id)?;
-            if task.deleted_at.is_some() {
-                return Err(DomainError::NotFound(format!("Tarefa {id}")));
-            }
-            if task.status != TaskStatus::Open {
-                return Ok(());
-            }
+            next_occurrence = self.complete_task_inner(id, today, false, None)?;
+            Ok(())
+        })?;
 
-            let now = Utc::now().to_rfc3339();
-            let changed = self.conn.execute(
-                "UPDATE tasks SET status = 'completed', completed_at = ?1, updated_at = ?1
-                 WHERE id = ?2 AND status = 'open' AND deleted_at IS NULL",
-                params![now, id],
-            )?;
+        Ok(CompleteTaskResult {
+            completed_task: self.get_task(id)?,
+            next_occurrence,
+        })
+    }
 
-            if changed == 1 {
-                if let Some(ref rule) = task.recurrence {
-                    // Guard against `complete -> reopen -> complete` duplicating an already-spawned occurrence.
-                    let existing_spawn: Option<String> = self
+    fn complete_task_inner(
+        &self,
+        id: &str,
+        today: NaiveDate,
+        detach_from_project: bool,
+        fallback_area_id: Option<String>,
+    ) -> DomainResult<Option<Task>> {
+        let task = self.get_task(id)?;
+        if task.deleted_at.is_some() {
+            return Err(DomainError::NotFound(format!("Tarefa {id}")));
+        }
+        if task.status != TaskStatus::Open {
+            return Ok(None);
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let changed = self.conn.execute(
+            "UPDATE tasks SET status = 'completed', completed_at = ?1, updated_at = ?1
+             WHERE id = ?2 AND status = 'open' AND deleted_at IS NULL",
+            params![now, id],
+        )?;
+
+        let mut next_occurrence = None;
+        if changed == 1 {
+            if let Some(ref rule) = task.recurrence {
+                // Guard against `complete -> reopen -> complete` (including when the first successor
+                // is sitting in Trash) ever producing two active occurrences for one parent.
+                let existing_spawn: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT spawned_next_id FROM tasks WHERE id = ?1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+
+                let spawn_state: Option<(String, Option<String>)> = match existing_spawn {
+                    Some(ref sid) => self
                         .conn
                         .query_row(
-                            "SELECT spawned_next_id FROM tasks WHERE id = ?1",
-                            params![id],
-                            |r| r.get(0),
+                            "SELECT id, deleted_at FROM tasks WHERE id = ?1",
+                            params![sid],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
                         )
-                        .optional()?
-                        .flatten();
-                    let spawn_still_alive = match existing_spawn {
-                        Some(ref sid) => self
-                            .conn
-                            .query_row(
-                                "SELECT id FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                                params![sid],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .optional()?
-                            .is_some(),
-                        None => false,
-                    };
+                        .optional()?,
+                    None => None,
+                };
 
-                    if !spawn_still_alive {
+                match spawn_state {
+                    Some((_, None)) => {
+                        // Successor is already alive; do not duplicate.
+                    }
+                    Some((sid, Some(_))) => {
+                        // Successor is in Trash; restore it instead of spawning a second successor.
+                        let mut restored = self.restore_task(&sid)?;
+                        if detach_from_project && restored.project_id.is_some() {
+                            let next_area = restored.area_id.clone().or(fallback_area_id);
+                            restored = self.update_task(
+                                &sid,
+                                UpdateTaskInput {
+                                    project_id: Some(None),
+                                    section_id: Some(None),
+                                    area_id: Some(next_area),
+                                    ..Default::default()
+                                },
+                            )?;
+                        }
+                        next_occurrence = Some(restored);
+                    }
+                    None => {
                         let next_date = next_occurrence_date(rule, task.planned_date, today);
                         let next_deadline = match (task.planned_date, task.deadline) {
                             (Some(p), Some(dl)) => Some(next_date + (dl - p)),
                             (None, Some(dl)) => Some(next_date + (dl - today)),
                             _ => None,
+                        };
+                        let (next_area, next_project, next_section) = if detach_from_project {
+                            (task.area_id.clone().or(fallback_area_id), None, None)
+                        } else {
+                            let valid_section = match &task.section_id {
+                                Some(sid) => self
+                                    .get_section(sid)
+                                    .ok()
+                                    .filter(|s| s.deleted_at.is_none())
+                                    .map(|s| s.id),
+                                None => None,
+                            };
+                            (task.area_id.clone(), task.project_id.clone(), valid_section)
                         };
                         let next_input = CreateTaskInput {
                             title: task.title.clone(),
@@ -1191,9 +1359,9 @@ impl TaskStore {
                             time_block: task.time_block,
                             deadline: next_deadline,
                             recurrence: Some(rule.clone()),
-                            area_id: task.area_id.clone(),
-                            project_id: task.project_id.clone(),
-                            section_id: task.section_id.clone(),
+                            area_id: next_area,
+                            project_id: next_project,
+                            section_id: next_section,
                             tag_names: task.tags.iter().map(|t| t.name.clone()).collect(),
                             checklist_titles: task.checklist.iter().map(|c| c.title.clone()).collect(),
                         };
@@ -1205,15 +1373,11 @@ impl TaskStore {
                         next_occurrence = Some(spawned);
                     }
                 }
-                self.bump_revision()?;
             }
-            Ok(())
-        })?;
+            self.bump_revision()?;
+        }
 
-        Ok(CompleteTaskResult {
-            completed_task: self.get_task(id)?,
-            next_occurrence,
-        })
+        Ok(next_occurrence)
     }
 
     pub fn reopen_task(&self, id: &str) -> DomainResult<Task> {
@@ -1307,8 +1471,15 @@ impl TaskStore {
 
     pub fn purge_task(&self, id: &str) -> DomainResult<()> {
         self.with_immediate_tx(|| {
-            self.conn
-                .execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+            let changed = self.conn.execute(
+                "DELETE FROM tasks WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+            )?;
+            if changed == 0 {
+                return Err(DomainError::Conflict(format!(
+                    "Tarefa {id} não está na Lixeira (pode ter sido restaurada)"
+                )));
+            }
             self.bump_revision()?;
             Ok(())
         })
@@ -1431,6 +1602,65 @@ impl TaskStore {
         })
     }
 
+    pub fn restore_checklist_item(&self, item_id: &str) -> DomainResult<ChecklistItem> {
+        self.with_immediate_tx(|| {
+            let task_id: String = self
+                .conn
+                .query_row(
+                    "SELECT task_id FROM checklist_items WHERE id = ?1 AND deleted_at IS NOT NULL",
+                    params![item_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| DomainError::NotFound(format!("Item de checklist {item_id}")))?;
+            let task = self.get_task(&task_id)?;
+            if task.deleted_at.is_some() {
+                return Err(DomainError::Conflict(
+                    "Restaure a Tarefa antes de restaurar este passo de Checklist".into(),
+                ));
+            }
+            self.conn.execute(
+                "UPDATE checklist_items SET deleted_at = NULL WHERE id = ?1",
+                params![item_id],
+            )?;
+            self.bump_revision()?;
+            Ok(())
+        })?;
+        self.conn
+            .query_row(
+                "SELECT id, task_id, title, completed, position
+                 FROM checklist_items WHERE id = ?1 AND deleted_at IS NULL",
+                params![item_id],
+                |row| {
+                    Ok(ChecklistItem {
+                        id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        title: row.get(2)?,
+                        completed: row.get::<_, i64>(3)? != 0,
+                        position: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| DomainError::NotFound(format!("Item de checklist {item_id}")))
+    }
+
+    pub fn purge_checklist_item(&self, item_id: &str) -> DomainResult<()> {
+        self.with_immediate_tx(|| {
+            let changed = self.conn.execute(
+                "DELETE FROM checklist_items WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![item_id],
+            )?;
+            if changed == 0 {
+                return Err(DomainError::Conflict(format!(
+                    "Item de checklist {item_id} não está na Lixeira (pode ter sido restaurado)"
+                )));
+            }
+            self.bump_revision()?;
+            Ok(())
+        })
+    }
+
     pub fn get_task(&self, id: &str) -> DomainResult<Task> {
         let mut task = self
             .conn
@@ -1527,12 +1757,31 @@ impl TaskStore {
         )
     }
 
+    /// Lists tasks available at any time (strictly `schedule_state = 'anytime'`, excluding Someday projects).
     pub fn list_anytime(&self) -> DomainResult<Vec<Task>> {
         self.query_tasks(
             &format!(
-                "WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER}
-                   AND schedule_state IN ('anytime', 'scheduled')
-                 ORDER BY priority ASC, planned_date ASC, position ASC"
+                "WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER} {NON_SOMEDAY_PROJECT_FILTER}
+                   AND schedule_state = 'anytime'
+                 ORDER BY priority ASC, position ASC, created_at DESC"
+            ),
+            [],
+        )
+    }
+
+    /// Lists all active open tasks across Inbox, Scheduled, and Anytime (for Focus and Countdown selectors).
+    pub fn list_open_tasks(&self) -> DomainResult<Vec<Task>> {
+        self.query_tasks(
+            &format!(
+                "WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER} {NON_SOMEDAY_PROJECT_FILTER}
+                   AND schedule_state != 'someday'
+                 ORDER BY
+                   CASE WHEN deadline IS NULL THEN 1 ELSE 0 END ASC,
+                   deadline ASC,
+                   CASE WHEN planned_date IS NULL THEN 1 ELSE 0 END ASC,
+                   planned_date ASC,
+                   priority ASC,
+                   position ASC"
             ),
             [],
         )
@@ -1601,7 +1850,10 @@ impl TaskStore {
             let batch = self.query_tasks(
                 &format!(
                     "WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER}
-                       AND id IN (SELECT task_id FROM task_tags WHERE tag_id = ?1)
+                       AND (
+                         id IN (SELECT task_id FROM task_tags WHERE tag_id = ?1)
+                         OR project_id IN (SELECT project_id FROM project_tags WHERE tag_id = ?1)
+                       )
                      ORDER BY priority ASC, planned_date ASC, position ASC"
                 ),
                 params![tid],
@@ -1636,7 +1888,7 @@ impl TaskStore {
     pub fn get_eisenhower_matrix(&self) -> DomainResult<EisenhowerMatrix> {
         let open = self.query_tasks(
             &format!(
-                "WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER}
+                "WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER} {NON_SOMEDAY_PROJECT_FILTER}
                    AND schedule_state != 'someday'
                  ORDER BY
                    CASE WHEN deadline IS NULL THEN 1 ELSE 0 END ASC,
@@ -1671,12 +1923,13 @@ impl TaskStore {
         )?;
 
         let mut stmt_p = self.conn.prepare(
-            "SELECT id, name, notes, area_id, parent_project_id, deadline, status, position, created_at, updated_at, completed_at, deleted_at
+            "SELECT id, name, notes, area_id, parent_project_id, deadline, status, schedule_state, position, created_at, updated_at, completed_at, deleted_at
              FROM projects WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC",
         )?;
-        let projects = stmt_p
+        let mut projects = stmt_p
             .query_map([], row_to_project)?
             .collect::<Result<Vec<_>, _>>()?;
+        self.hydrate_projects(&mut projects)?;
 
         let mut stmt_a = self.conn.prepare(
             "SELECT id, name, position, created_at, updated_at, deleted_at
@@ -1686,14 +1939,42 @@ impl TaskStore {
             .query_map([], row_to_area)?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let mut stmt_s = self.conn.prepare(
+            "SELECT id, project_id, name, position, created_at, updated_at, deleted_at
+             FROM sections WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC",
+        )?;
+        let sections = stmt_s
+            .query_map([], row_to_section)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut stmt_cl = self.conn.prepare(
+            "SELECT id, task_id, title, completed, position
+             FROM checklist_items WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC",
+        )?;
+        let checklist_items = stmt_cl
+            .query_map([], |row| {
+                Ok(ChecklistItem {
+                    id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    title: row.get(2)?,
+                    completed: row.get::<_, i64>(3)? != 0,
+                    position: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
         let habits = self.list_deleted_habits()?;
+        let habit_checkins = self.list_deleted_habit_checkins()?;
         let countdowns = self.list_deleted_countdowns()?;
 
         Ok(TrashBundle {
             tasks,
             projects,
             areas,
+            sections,
+            checklist_items,
             habits,
+            habit_checkins,
             countdowns,
         })
     }
@@ -1725,17 +2006,23 @@ impl TaskStore {
             |r| r.get(0),
         )?;
         let anytime: i64 = self.conn.query_row(
-            &format!("SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER} AND schedule_state IN ('anytime', 'scheduled')"),
+            &format!("SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER} {NON_SOMEDAY_PROJECT_FILTER} AND schedule_state = 'anytime'"),
             [],
             |r| r.get(0),
         )?;
-        let someday: i64 = self.conn.query_row(
+        let someday_tasks: i64 = self.conn.query_row(
             &format!("SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER} AND schedule_state = 'someday'"),
             [],
             |r| r.get(0),
         )?;
+        let someday_projects: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL AND status = 'active' AND schedule_state = 'someday'",
+            [],
+            |r| r.get(0),
+        )?;
+        let someday = someday_tasks + someday_projects;
         let eisenhower_open: i64 = self.conn.query_row(
-            &format!("SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER} AND schedule_state != 'someday'"),
+            &format!("SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER} {NON_SOMEDAY_PROJECT_FILTER} AND schedule_state != 'someday'"),
             [],
             |r| r.get(0),
         )?;
@@ -1754,8 +2041,23 @@ impl TaskStore {
             [],
             |r| r.get(0),
         )?;
+        let trash_sections: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sections WHERE deleted_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let trash_checklist: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM checklist_items WHERE deleted_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
         let trash_habits: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM habits WHERE deleted_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let trash_checkins: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM habit_checkins WHERE deleted_at IS NOT NULL",
             [],
             |r| r.get(0),
         )?;
@@ -1791,8 +2093,14 @@ impl TaskStore {
             habits_due_today,
             countdowns: countdowns_count as usize,
             active_focus,
-            trash: (trash_tasks + trash_projects + trash_areas + trash_habits + trash_countdowns)
-                as usize,
+            trash: (trash_tasks
+                + trash_projects
+                + trash_areas
+                + trash_sections
+                + trash_checklist
+                + trash_habits
+                + trash_checkins
+                + trash_countdowns) as usize,
         })
     }
 
@@ -1817,12 +2125,34 @@ impl TaskStore {
     ) -> DomainResult<Task> {
         self.with_immediate_tx(|| {
             let project_id = match project_path {
-                Some(path) => self.resolve_project_path(path, create_missing_projects)?,
-                None => default_project_id.clone(),
+                Some(path) if !path.is_empty() => {
+                    match self.resolve_project_path(path, create_missing_projects)? {
+                        Some(pid) => Some(pid),
+                        None => {
+                            return Err(DomainError::NotFound(format!(
+                                "Projeto '#{}' não encontrado (ative a criação de projetos para criá-lo)",
+                                path.join("/")
+                            )));
+                        }
+                    }
+                }
+                _ => default_project_id.clone(),
             };
             let section_id = match (&project_id, section_name) {
                 (Some(pid), Some(sec)) => {
-                    self.resolve_section_by_name(pid, sec, create_missing_projects)?
+                    match self.resolve_section_by_name(pid, sec, create_missing_projects)? {
+                        Some(sid) => Some(sid),
+                        None => {
+                            return Err(DomainError::NotFound(format!(
+                                "Seção '/{sec}' não encontrada no projeto (ative a criação de projetos/seções para criá-la)"
+                            )));
+                        }
+                    }
+                }
+                (None, Some(sec)) => {
+                    return Err(DomainError::InvalidInput(format!(
+                        "Seção '/{sec}' exige um Projeto selecionado ou informado com #Projeto"
+                    )));
                 }
                 (Some(pid), None) if default_project_id.as_deref() == Some(pid.as_str()) => {
                     default_section_id
@@ -1917,7 +2247,7 @@ impl TaskStore {
                 })?;
                 Ok(Some(created.id))
             }
-            None => Ok(Some(top.id)),
+            None => Ok(None),
         }
     }
 
@@ -1993,6 +2323,69 @@ impl TaskStore {
                     });
                 }
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn set_project_tags(&self, project_id: &str, tag_names: &[String]) -> DomainResult<()> {
+        self.conn.execute(
+            "DELETE FROM project_tags WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        for name in tag_names {
+            let trimmed = name.trim().trim_start_matches('@');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let tag = self.ensure_tag(trimmed)?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO project_tags (project_id, tag_id) VALUES (?1, ?2)",
+                params![project_id, tag.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn hydrate_projects(&self, projects: &mut [Project]) -> DomainResult<()> {
+        if projects.is_empty() {
+            return Ok(());
+        }
+        let mut tags_by_project: HashMap<String, Vec<Tag>> = HashMap::new();
+        for chunk in projects.chunks(500) {
+            let placeholders: String = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let id_refs: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|p| &p.id as &dyn rusqlite::ToSql).collect();
+            let sql = format!(
+                "SELECT pt.project_id, t.id, t.name, t.color
+                 FROM project_tags pt
+                 JOIN tags t ON t.id = pt.tag_id
+                 WHERE pt.project_id IN ({placeholders})
+                 ORDER BY t.name COLLATE NOCASE ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(id_refs.iter().copied()), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        Tag {
+                            id: row.get(1)?,
+                            name: row.get(2)?,
+                            color: row.get(3)?,
+                        },
+                    ))
+                })?;
+            for row in rows {
+                let (pid, tag) = row?;
+                tags_by_project.entry(pid).or_default().push(tag);
+            }
+        }
+        for proj in projects {
+            if let Some(t) = tags_by_project.remove(&proj.id) {
+                proj.tags = t;
             }
         }
         Ok(())
@@ -2159,13 +2552,15 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Project> {
         parent_project_id: row.get(4)?,
         deadline: parse_opt_date(row.get(5)?),
         status: ProjectStatus::from_db(&row.get::<_, String>(6)?),
-        position: row.get(7)?,
+        schedule_state: ProjectScheduleState::from_db(&row.get::<_, String>(7)?),
+        tags: Vec::new(),
+        position: row.get(8)?,
         progress_done: 0,
         progress_total: 0,
-        created_at: parse_dt(&row.get::<_, String>(8)?),
-        updated_at: parse_dt(&row.get::<_, String>(9)?),
-        completed_at: parse_opt_dt(row.get(10)?),
-        deleted_at: parse_opt_dt(row.get(11)?),
+        created_at: parse_dt(&row.get::<_, String>(9)?),
+        updated_at: parse_dt(&row.get::<_, String>(10)?),
+        completed_at: parse_opt_dt(row.get(11)?),
+        deleted_at: parse_opt_dt(row.get(12)?),
     })
 }
 
@@ -2448,5 +2843,231 @@ mod tests {
         let refreshed = store.get_project(&mestrado.id).unwrap();
         assert_eq!(refreshed.progress_done, 1);
         assert_eq!(refreshed.progress_total, 2);
+    }
+
+    #[test]
+    fn tx_guard_rolls_back_on_panic_and_subsequent_writes_commit() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = store.with_immediate_tx::<(), _>(|| {
+                store.create_area("Fantasma")?;
+                panic!("falha simulada dentro da transação");
+            });
+        }));
+        assert!(res.is_err());
+        assert!(store.conn.is_autocommit());
+        assert!(store.list_areas().unwrap().is_empty());
+
+        // Next transaction commits normally instead of silently sitting inside a leaked tx.
+        let ok = store.create_area("Real").unwrap();
+        assert_eq!(store.list_areas().unwrap().len(), 1);
+        assert_eq!(store.list_areas().unwrap()[0].id, ok.id);
+    }
+
+    #[test]
+    fn purge_refuses_active_or_restored_entities() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let t = store
+            .create_task(CreateTaskInput {
+                title: "Importante".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store.soft_delete_task(&t.id).unwrap();
+        store.restore_task(&t.id).unwrap();
+
+        let err = store.purge_task(&t.id);
+        assert!(matches!(err, Err(DomainError::Conflict(_))));
+        assert!(store.get_task(&t.id).is_ok());
+    }
+
+    #[test]
+    fn trash_includes_and_restores_sections_checklist_and_checkins() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let proj = store
+            .create_project(CreateProjectInput {
+                name: "P".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let sec = store.create_section(&proj.id, "Fase 1").unwrap();
+        let task = store
+            .create_task(CreateTaskInput {
+                title: "T".into(),
+                project_id: Some(proj.id.clone()),
+                section_id: Some(sec.id.clone()),
+                checklist_titles: vec!["Passo A".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let cl_id = task.checklist[0].id.clone();
+
+        let habit = store
+            .create_habit(crate::model::CreateHabitInput {
+                name: "H".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ci = store
+            .checkin_habit(
+                crate::model::CheckinHabitInput {
+                    habit_id: habit.id.clone(),
+                    date: Some(today),
+                    status: Some(CheckinStatus::Done),
+                    value: None,
+                    delta: None,
+                    notes: None,
+                },
+                today,
+            )
+            .unwrap();
+
+        store.soft_delete_section(&sec.id).unwrap();
+        store.delete_checklist_item(&cl_id).unwrap();
+        store.clear_habit_checkin(&habit.id, today).unwrap();
+
+        let trash = store.list_trash().unwrap();
+        assert_eq!(trash.sections.len(), 1);
+        assert_eq!(trash.checklist_items.len(), 1);
+        assert_eq!(trash.habit_checkins.len(), 1);
+        assert_eq!(store.get_sidebar_counts(today).unwrap().trash, 3);
+
+        // Restoring section preserves task's section_id link!
+        store.restore_section(&sec.id).unwrap();
+        assert_eq!(store.get_task(&task.id).unwrap().section_id.as_deref(), Some(sec.id.as_str()));
+
+        store.restore_checklist_item(&cl_id).unwrap();
+        assert_eq!(store.get_task(&task.id).unwrap().checklist.len(), 1);
+
+        store.restore_habit_checkin(&ci.id).unwrap();
+        assert_eq!(store.get_sidebar_counts(today).unwrap().trash, 0);
+    }
+
+    #[test]
+    fn complete_project_with_children_keeps_recurring_series_alive_detached() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let area = store.create_area("Pesquisa").unwrap();
+        let proj = store
+            .create_project(CreateProjectInput {
+                name: "Artigo".into(),
+                area_id: Some(area.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let rec = store
+            .create_task(CreateTaskInput {
+                title: "Backup semanal".into(),
+                schedule_state: Some(ScheduleState::Scheduled),
+                planned_date: Some(today),
+                recurrence: Some(RecurrenceRule::Daily),
+                project_id: Some(proj.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        store.complete_project_at(&proj.id, true, today).unwrap();
+        assert_eq!(store.get_task(&rec.id).unwrap().status, TaskStatus::Completed);
+        assert!(store.list_by_project(&proj.id, false).unwrap().is_empty());
+
+        // Next occurrence spawned detached into the project's Area!
+        let upcoming = store.list_upcoming(today).unwrap();
+        assert_eq!(upcoming.len(), 1);
+        assert_eq!(upcoming[0].title, "Backup semanal");
+        assert_eq!(upcoming[0].project_id, None);
+        assert_eq!(upcoming[0].area_id.as_deref(), Some(area.id.as_str()));
+    }
+
+    #[test]
+    fn recompleting_recurring_task_restores_trashed_successor_instead_of_duplicating() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let t = store
+            .create_task(CreateTaskInput {
+                title: "Revisar".into(),
+                schedule_state: Some(ScheduleState::Scheduled),
+                planned_date: Some(today),
+                recurrence: Some(RecurrenceRule::Daily),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let r1 = store.complete_task(&t.id, today).unwrap();
+        let succ = r1.next_occurrence.unwrap();
+        store.soft_delete_task(&succ.id).unwrap();
+        store.reopen_task(&t.id).unwrap();
+        let r2 = store.complete_task(&t.id, today).unwrap();
+        assert_eq!(r2.next_occurrence.unwrap().id, succ.id);
+        assert_eq!(store.list_upcoming(today).unwrap().len(), 1);
+        assert!(store.list_trash().unwrap().tasks.is_empty());
+    }
+
+    #[test]
+    fn quick_add_rejects_missing_child_project_without_falling_back_to_parent() {
+        let store = TaskStore::open_in_memory().unwrap();
+        store
+            .create_project(CreateProjectInput {
+                name: "Mestrado".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let err = store.quick_add_resolved(
+            "Estudar".into(),
+            Priority::P4,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&["Mestrado".into(), "Física".into()]),
+            None,
+            false,
+            None,
+            None,
+            None,
+            vec![],
+        );
+        assert!(matches!(err, Err(DomainError::NotFound(_))));
+    }
+
+    #[test]
+    fn anytime_excludes_scheduled_tasks_and_supports_someday_tagged_projects() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let proj = store
+            .create_project(CreateProjectInput {
+                name: "Ideias".into(),
+                schedule_state: Some(ProjectScheduleState::Someday),
+                tag_names: vec!["futuro".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(proj.schedule_state, ProjectScheduleState::Someday);
+        assert_eq!(proj.tags.len(), 1);
+        assert_eq!(proj.tags[0].name, "futuro");
+
+        store
+            .create_task(CreateTaskInput {
+                title: "Agendada".into(),
+                schedule_state: Some(ScheduleState::Scheduled),
+                planned_date: Some(today),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .create_task(CreateTaskInput {
+                title: "Livre".into(),
+                schedule_state: Some(ScheduleState::Anytime),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let anytime = store.list_anytime().unwrap();
+        assert_eq!(anytime.len(), 1);
+        assert_eq!(anytime[0].title, "Livre");
+        assert_eq!(store.get_sidebar_counts(today).unwrap().anytime, 1);
+        assert_eq!(store.list_open_tasks().unwrap().len(), 2);
     }
 }

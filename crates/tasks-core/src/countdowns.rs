@@ -182,8 +182,15 @@ impl TaskStore {
 
     pub fn purge_countdown(&self, id: &str) -> DomainResult<()> {
         self.with_immediate_tx(|| {
-            self.conn
-                .execute("DELETE FROM countdowns WHERE id = ?1", params![id])?;
+            let changed = self.conn.execute(
+                "DELETE FROM countdowns WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+            )?;
+            if changed == 0 {
+                return Err(DomainError::Conflict(format!(
+                    "Countdown {id} não está na Lixeira (pode ter sido restaurado)"
+                )));
+            }
             self.bump_revision()?;
             Ok(())
         })
@@ -319,6 +326,9 @@ impl TaskStore {
 }
 
 fn next_yearly_date(base: NaiveDate, today: NaiveDate) -> NaiveDate {
+    if base >= today {
+        return base;
+    }
     let m = base.month();
     let d = base.day();
     let make = |y: i32| -> NaiveDate {
@@ -442,5 +452,30 @@ mod tests {
             NaiveDate::from_ymd_opt(2027, 3, 15).unwrap()
         );
         assert!(list[0].days_delta > 0);
+    }
+
+    #[test]
+    fn yearly_countdown_preserves_future_start_year() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let future_target = NaiveDate::from_ymd_opt(2030, 12, 31).unwrap();
+
+        let created = store
+            .create_countdown(
+                CreateCountdownInput {
+                    title: "Marco 2030".into(),
+                    notes: String::new(),
+                    target_date: Some(future_target),
+                    direction: CountdownDirection::Down,
+                    repeat_yearly: true,
+                    pinned: false,
+                    project_id: None,
+                    task_id: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert_eq!(created.effective_date, future_target);
+        assert_eq!(created.days_delta, (future_target - today).num_days());
     }
 }

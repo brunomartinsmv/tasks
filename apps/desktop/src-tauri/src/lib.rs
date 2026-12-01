@@ -96,6 +96,7 @@ async fn list_tasks_by_view(
             "inbox" => store.list_inbox().map_err(map_err),
             "upcoming" => store.list_upcoming(today).map_err(map_err),
             "anytime" => store.list_anytime().map_err(map_err),
+            "open" => store.list_open_tasks().map_err(map_err),
             "someday" => store.list_someday().map_err(map_err),
             "logbook" => store.list_logbook(100).map_err(map_err),
             "project" => {
@@ -300,6 +301,25 @@ async fn delete_checklist_item(state: State<'_, AppState>, item_id: String) -> R
 }
 
 #[tauri::command]
+async fn restore_checklist_item(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<ChecklistItem, String> {
+    with_store(state, move |store| {
+        store.restore_checklist_item(&item_id).map_err(map_err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn purge_checklist_item(state: State<'_, AppState>, item_id: String) -> Result<(), String> {
+    with_store(state, move |store| {
+        store.purge_checklist_item(&item_id).map_err(map_err)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn create_area(state: State<'_, AppState>, name: String) -> Result<Area, String> {
     with_store(state, move |store| store.create_area(&name).map_err(map_err)).await
 }
@@ -326,6 +346,11 @@ async fn restore_area(state: State<'_, AppState>, id: String) -> Result<Area, St
         store.restore_area(&id).map_err(map_err)
     })
     .await
+}
+
+#[tauri::command]
+async fn purge_area(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    with_store(state, move |store| store.purge_area(&id).map_err(map_err)).await
 }
 
 #[tauri::command]
@@ -359,7 +384,7 @@ async fn complete_project(
 ) -> Result<Project, String> {
     with_store(state, move |store| {
         store
-            .complete_project(&id, complete_children)
+            .complete_project_at(&id, complete_children, today_local())
             .map_err(map_err)
     })
     .await
@@ -382,6 +407,11 @@ async fn restore_project(state: State<'_, AppState>, id: String) -> Result<Proje
 }
 
 #[tauri::command]
+async fn purge_project(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    with_store(state, move |store| store.purge_project(&id).map_err(map_err)).await
+}
+
+#[tauri::command]
 async fn create_section(
     state: State<'_, AppState>,
     project_id: String,
@@ -399,6 +429,19 @@ async fn soft_delete_section(state: State<'_, AppState>, id: String) -> Result<(
         store.soft_delete_section(&id).map_err(map_err)
     })
     .await
+}
+
+#[tauri::command]
+async fn restore_section(state: State<'_, AppState>, id: String) -> Result<Section, String> {
+    with_store(state, move |store| {
+        store.restore_section(&id).map_err(map_err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn purge_section(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    with_store(state, move |store| store.purge_section(&id).map_err(map_err)).await
 }
 
 // Phase 2: Habits
@@ -479,6 +522,25 @@ async fn restore_habit(state: State<'_, AppState>, id: String) -> Result<Habit, 
 #[tauri::command]
 async fn purge_habit(state: State<'_, AppState>, id: String) -> Result<(), String> {
     with_store(state, move |store| store.purge_habit(&id).map_err(map_err)).await
+}
+
+#[tauri::command]
+async fn restore_habit_checkin(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<HabitCheckin, String> {
+    with_store(state, move |store| {
+        store.restore_habit_checkin(&id).map_err(map_err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn purge_habit_checkin(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    with_store(state, move |store| {
+        store.purge_habit_checkin(&id).map_err(map_err)
+    })
+    .await
 }
 
 // Phase 2: Focus Sessions (Pomodoro / Stopwatch)
@@ -679,17 +741,23 @@ pub fn run() {
             add_checklist_item,
             toggle_checklist_item,
             delete_checklist_item,
+            restore_checklist_item,
+            purge_checklist_item,
             create_area,
             rename_area,
             soft_delete_area,
             restore_area,
+            purge_area,
             create_project,
             update_project,
             complete_project,
             soft_delete_project,
             restore_project,
+            purge_project,
             create_section,
             soft_delete_section,
+            restore_section,
+            purge_section,
             list_habits,
             create_habit,
             update_habit,
@@ -698,6 +766,8 @@ pub fn run() {
             soft_delete_habit,
             restore_habit,
             purge_habit,
+            restore_habit_checkin,
+            purge_habit_checkin,
             get_focus_overview,
             update_focus_settings,
             start_focus_session,

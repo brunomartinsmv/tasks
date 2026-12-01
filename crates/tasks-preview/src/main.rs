@@ -16,9 +16,60 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use uuid::Uuid;
 
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
+const WORKER_COUNT: usize = 16;
 
 fn today_local() -> NaiveDate {
     Local::now().date_naive()
+}
+
+struct CliOptions {
+    bind: Option<String>,
+    dist_dir: Option<PathBuf>,
+    allowed_hosts: Vec<String>,
+}
+
+fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, String> {
+    let mut iter = args.into_iter().skip(1);
+    let mut opts = CliOptions {
+        bind: None,
+        dist_dir: None,
+        allowed_hosts: Vec::new(),
+    };
+    while let Some(arg) = iter.next() {
+        if let Some(v) = arg.strip_prefix("--bind=") {
+            opts.bind = Some(v.to_string());
+        } else if arg == "--bind" {
+            opts.bind = Some(iter.next().ok_or("Faltou valor após --bind")?);
+        } else if let Some(v) = arg.strip_prefix("--allow-host=") {
+            opts.allowed_hosts.push(v.to_string());
+        } else if arg == "--allow-host" {
+            opts.allowed_hosts
+                .push(iter.next().ok_or("Faltou valor após --allow-host")?);
+        } else if let Some(v) = arg.strip_prefix("--dist=") {
+            opts.dist_dir = Some(PathBuf::from(v));
+        } else if arg == "--dist" {
+            opts.dist_dir = Some(PathBuf::from(
+                iter.next().ok_or("Faltou valor após --dist")?,
+            ));
+        } else {
+            return Err(format!(
+                "Argumento desconhecido: {arg}. Uso: tasks-preview [--bind HOST:PORT] [--allow-host HOST] [--dist DIR]"
+            ));
+        }
+    }
+    Ok(opts)
+}
+
+fn parse_optional_date(args: &Value, key: &str) -> Result<Option<NaiveDate>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| format!("Data inválida em '{key}': esperado YYYY-MM-DD, recebido '{s}'")),
+        Some(_) => Err(format!(
+            "Campo '{key}' deve ser uma string no formato YYYY-MM-DD"
+        )),
+    }
 }
 
 struct PreviewConfig {
@@ -36,10 +87,21 @@ fn is_loopback_bind(bind: &str) -> bool {
 }
 
 fn main() {
-    let bind = std::env::var("TASKS_PREVIEW_BIND").unwrap_or_else(|_| "127.0.0.1:1421".into());
-    let dist_dir = std::env::var("TASKS_DIST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("apps/desktop/dist"));
+    let cli = match parse_cli_args(std::env::args()) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("tasks-preview: {err}");
+            std::process::exit(2);
+        }
+    };
+    let bind = cli
+        .bind
+        .or_else(|| std::env::var("TASKS_PREVIEW_BIND").ok())
+        .unwrap_or_else(|| "127.0.0.1:1421".into());
+    let dist_dir = cli
+        .dist_dir
+        .or_else(|| std::env::var("TASKS_DIST_DIR").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("apps/desktop/dist"));
     let canon_dist = std::fs::canonicalize(&dist_dir).unwrap_or_else(|_| dist_dir.clone());
     let token = std::env::var("TASKS_PREVIEW_TOKEN")
         .ok()
@@ -67,6 +129,12 @@ fn main() {
             }
         }
     }
+    for h in cli.allowed_hosts {
+        let h = h.trim();
+        if !h.is_empty() && !allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+            allowed_hosts.push(h.to_string());
+        }
+    }
 
     let store = match TaskStore::open_default() {
         Ok(s) => Arc::new(Mutex::new(s)),
@@ -77,7 +145,7 @@ fn main() {
     };
 
     let server = match Server::http(&bind) {
-        Ok(s) => s,
+        Ok(s) => Arc::new(s),
         Err(err) => {
             eprintln!("tasks-preview: failed to bind {bind}: {err}");
             std::process::exit(1);
@@ -103,26 +171,39 @@ fn main() {
             "tasks-preview listening on http://{bind}/#token={} (network mode, allowed hosts: {:?})",
             cfg.token, cfg.allowed_hosts
         );
+        if bind.starts_with("0.0.0.0:") && cfg.allowed_hosts.len() <= 2 {
+            eprintln!(
+                "Aviso: usando 0.0.0.0 sem --allow-host ou TASKS_PREVIEW_ALLOWED_HOSTS; acessos remotos receberão HTTP 421 até autorizar o IP/hostname."
+            );
+        }
     }
 
-    for req in server.incoming_requests() {
+    // Bounded worker pool prevents unbounded thread creation from unauthenticated LAN requests.
+    let mut handles = Vec::with_capacity(WORKER_COUNT);
+    for _ in 0..WORKER_COUNT {
+        let server = Arc::clone(&server);
         let store = Arc::clone(&store);
         let cfg = Arc::clone(&cfg);
-        std::thread::spawn(move || {
-            if !host_is_allowed(&req, &cfg) {
-                let _ = req.respond(with_security_headers(json_response(
-                    421,
-                    &json!({ "error": "Host não autorizado" }),
-                )));
-                return;
+        handles.push(std::thread::spawn(move || {
+            while let Ok(req) = server.recv() {
+                if !host_is_allowed(&req, &cfg) {
+                    let _ = req.respond(with_security_headers(json_response(
+                        421,
+                        &json!({ "error": "Host não autorizado" }),
+                    )));
+                    continue;
+                }
+                let url = req.url().split('?').next().unwrap_or("/").to_string();
+                if let Some(cmd) = url.strip_prefix("/api/") {
+                    handle_api(&store, &cfg, cmd, req);
+                } else {
+                    serve_static(&cfg, &url, req);
+                }
             }
-            let url = req.url().split('?').next().unwrap_or("/").to_string();
-            if let Some(cmd) = url.strip_prefix("/api/") {
-                handle_api(&store, &cfg, cmd, req);
-            } else {
-                serve_static(&cfg, &url, req);
-            }
-        });
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
     }
 }
 
@@ -245,7 +326,15 @@ fn handle_api(store: &Mutex<TaskStore>, cfg: &PreviewConfig, cmd: &str, mut req:
     if !cfg.allow_purge
         && matches!(
             cmd,
-            "purge_task" | "purge_habit" | "purge_countdown" | "empty_trash"
+            "purge_task"
+                | "purge_project"
+                | "purge_area"
+                | "purge_section"
+                | "purge_checklist_item"
+                | "purge_habit"
+                | "purge_habit_checkin"
+                | "purge_countdown"
+                | "empty_trash"
         )
     {
         let _ = req.respond(json_response(
@@ -408,6 +497,7 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
                 "inbox" => store.list_inbox().map_err(map_err)?,
                 "upcoming" => store.list_upcoming(today).map_err(map_err)?,
                 "anytime" => store.list_anytime().map_err(map_err)?,
+                "open" => store.list_open_tasks().map_err(map_err)?,
                 "someday" => store.list_someday().map_err(map_err)?,
                 "logbook" => store.list_logbook(100).map_err(map_err)?,
                 "project" => store
@@ -479,6 +569,15 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
             store.delete_checklist_item(item_id).map_err(map_err)?;
             Ok(json!(null))
         }
+        "restore_checklist_item" => {
+            let item_id = args.get("itemId").and_then(Value::as_str).ok_or("itemId ausente")?;
+            Ok(json!(store.restore_checklist_item(item_id).map_err(map_err)?))
+        }
+        "purge_checklist_item" => {
+            let item_id = args.get("itemId").and_then(Value::as_str).ok_or("itemId ausente")?;
+            store.purge_checklist_item(item_id).map_err(map_err)?;
+            Ok(json!(null))
+        }
         "create_area" => {
             let name = args.get("name").and_then(Value::as_str).ok_or("name ausente")?;
             Ok(json!(store.create_area(name).map_err(map_err)?))
@@ -496,6 +595,11 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
         "restore_area" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
             Ok(json!(store.restore_area(id).map_err(map_err)?))
+        }
+        "purge_area" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
+            store.purge_area(id).map_err(map_err)?;
+            Ok(json!(null))
         }
         "create_project" => {
             let input: CreateProjectInput =
@@ -516,7 +620,7 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
                 .get("completeChildren")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            Ok(json!(store.complete_project(id, complete_children).map_err(map_err)?))
+            Ok(json!(store.complete_project_at(id, complete_children, today).map_err(map_err)?))
         }
         "soft_delete_project" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
@@ -526,6 +630,11 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
         "restore_project" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
             Ok(json!(store.restore_project(id).map_err(map_err)?))
+        }
+        "purge_project" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
+            store.purge_project(id).map_err(map_err)?;
+            Ok(json!(null))
         }
         "create_section" => {
             let project_id = args
@@ -538,6 +647,15 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
         "soft_delete_section" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
             store.soft_delete_section(id).map_err(map_err)?;
+            Ok(json!(null))
+        }
+        "restore_section" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
+            Ok(json!(store.restore_section(id).map_err(map_err)?))
+        }
+        "purge_section" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
+            store.purge_section(id).map_err(map_err)?;
             Ok(json!(null))
         }
         "list_habits" => {
@@ -572,12 +690,17 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
         }
         "clear_habit_checkin" => {
             let habit_id = args.get("habitId").and_then(Value::as_str).ok_or("habitId ausente")?;
-            let date = args
-                .get("date")
-                .and_then(Value::as_str)
-                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-                .unwrap_or(today);
+            let date = parse_optional_date(args, "date")?.unwrap_or(today);
             store.clear_habit_checkin(habit_id, date).map_err(map_err)?;
+            Ok(json!(null))
+        }
+        "restore_habit_checkin" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
+            Ok(json!(store.restore_habit_checkin(id).map_err(map_err)?))
+        }
+        "purge_habit_checkin" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
+            store.purge_habit_checkin(id).map_err(map_err)?;
             Ok(json!(null))
         }
         "soft_delete_habit" => {
@@ -724,5 +847,73 @@ fn serve_static(cfg: &PreviewConfig, url: &str, req: Request) {
                 Response::from_string("Not Found").with_status_code(404),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_habit_checkin_rejects_malformed_date_without_touching_today() {
+        let store = Mutex::new(TaskStore::open_in_memory().unwrap());
+        let created = dispatch(
+            &store,
+            "create_habit",
+            &json!({ "input": { "name": "Ler" } }),
+        )
+        .unwrap();
+        let habit_id = created["id"].as_str().unwrap().to_string();
+
+        dispatch(
+            &store,
+            "checkin_habit",
+            &json!({ "input": { "habit_id": habit_id } }),
+        )
+        .unwrap();
+
+        let err = dispatch(
+            &store,
+            "clear_habit_checkin",
+            &json!({ "habitId": habit_id, "date": "2026-99-99" }),
+        )
+        .unwrap_err();
+        assert!(err.contains("Data inválida"));
+
+        // Today's check-in must still be present!
+        let habits = dispatch(&store, "list_habits", &json!({})).unwrap();
+        assert_eq!(habits[0]["today_checkin"]["status"], "done");
+    }
+
+    #[test]
+    fn parses_cli_bind_and_allow_host_flags() {
+        let opts = parse_cli_args(vec![
+            "tasks-preview".into(),
+            "--bind".into(),
+            "0.0.0.0:1421".into(),
+            "--allow-host".into(),
+            "100.75.236.13".into(),
+            "--allow-host=macbook.local".into(),
+        ])
+        .unwrap();
+        assert_eq!(opts.bind.as_deref(), Some("0.0.0.0:1421"));
+        assert_eq!(
+            opts.allowed_hosts,
+            vec!["100.75.236.13".to_string(), "macbook.local".to_string()]
+        );
+    }
+
+    #[test]
+    fn purge_rejects_active_task_in_preview_dispatch() {
+        let store = Mutex::new(TaskStore::open_in_memory().unwrap());
+        let t = dispatch(
+            &store,
+            "create_task",
+            &json!({ "input": { "title": "Ativa" } }),
+        )
+        .unwrap();
+        let id = t["id"].as_str().unwrap();
+        let err = dispatch(&store, "purge_task", &json!({ "id": id })).unwrap_err();
+        assert!(err.contains("Conflito"));
     }
 }

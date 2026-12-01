@@ -17,6 +17,9 @@ pub enum DomainError {
     #[error("Entrada inválida: {0}")]
     InvalidInput(String),
 
+    #[error("Conflito de estado: {0}")]
+    Conflict(String),
+
     #[error("Schema do banco (v{found}) é mais novo que o suportado por este binário (v{supported})")]
     IncompatibleSchema { found: u32, supported: u32 },
 

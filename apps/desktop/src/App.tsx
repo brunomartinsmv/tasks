@@ -90,6 +90,7 @@ export default function App() {
   const [quickModalOpen, setQuickModalOpen] = useState(false);
   const [newSectionName, setNewSectionName] = useState("");
   const [newSubprojectName, setNewSubprojectName] = useState("");
+  const [newProjectTag, setNewProjectTag] = useState("");
   const [showSectionForm, setShowSectionForm] = useState(false);
   const [showSubprojectForm, setShowSubprojectForm] = useState(false);
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
@@ -104,6 +105,7 @@ export default function App() {
   const [breakRemainingSeconds, setBreakRemainingSeconds] = useState<number | null>(null);
   const [completedCycles, setCompletedCycles] = useState(0);
   const autoFinishingRef = useRef(false);
+  const finishingFocusRef = useRef(false);
   const refreshSeqRef = useRef(0);
 
   const [dark, setDark] = useState(() => {
@@ -157,15 +159,14 @@ export default function App() {
       }
 
       if (activeView.kind === "focus") {
-        const [ov, anytimeList, inboxList, habitList] = await Promise.all([
+        const [ov, openList, habitList] = await Promise.all([
           api.getFocusOverview(),
-          api.listTasksByView("anytime"),
-          api.listTasksByView("inbox"),
+          api.listOpenTasks(),
           api.listHabits(false),
         ]);
         if (seq !== refreshSeqRef.current) return;
         setFocusOverview(ov);
-        setOpenTasksForPicker([...inboxList, ...anytimeList]);
+        setOpenTasksForPicker(openList);
         setHabits(habitList);
         syncActiveFocusFromBackend(ov.active_session);
         return;
@@ -187,15 +188,14 @@ export default function App() {
         setHabits(list);
         syncActiveFocusFromBackend(af);
       } else if (activeView.kind === "countdowns") {
-        const [cds, anytimeList, inboxList, af] = await Promise.all([
+        const [cds, openList, af] = await Promise.all([
           api.listCountdowns(),
-          api.listTasksByView("anytime"),
-          api.listTasksByView("inbox"),
+          api.listOpenTasks(),
           focusPromise,
         ]);
         if (seq !== refreshSeqRef.current) return;
         setCountdowns(cds);
-        setOpenTasksForPicker([...inboxList, ...anytimeList]);
+        setOpenTasksForPicker(openList);
         syncActiveFocusFromBackend(af);
       } else if (activeView.kind === "trash") {
         const [tr, af] = await Promise.all([api.listTrash(), focusPromise]);
@@ -269,7 +269,8 @@ export default function App() {
 
   const finishActiveFocus = useCallback(
     async (completed: boolean) => {
-      if (!activeFocus) return;
+      if (!activeFocus || finishingFocusRef.current) return;
+      finishingFocusRef.current = true;
       let elapsed = Math.max(1, computeWallElapsed(activeFocus));
       if (
         activeFocus.session.mode === "pomodoro" &&
@@ -279,16 +280,20 @@ export default function App() {
       }
       const id = activeFocus.session.id;
       const mode = activeFocus.session.mode;
-      setActiveFocus(null);
-      setElapsedSeconds(0);
-      await runAction(async () => {
-        await api.finishFocusSession({ id, elapsed_seconds: elapsed, completed });
-        if (completed && mode === "pomodoro") {
-          setCompletedCycles((c) => c + 1);
-          playSoftBellChime();
-        }
-        await refresh();
-      });
+      try {
+        await runAction(async () => {
+          await api.finishFocusSession({ id, elapsed_seconds: elapsed, completed });
+          setActiveFocus(null);
+          setElapsedSeconds(0);
+          if (completed && mode === "pomodoro") {
+            setCompletedCycles((c) => c + 1);
+            playSoftBellChime();
+          }
+          await refresh();
+        });
+      } finally {
+        finishingFocusRef.current = false;
+      }
     },
     [activeFocus, refresh, runAction],
   );
@@ -713,8 +718,12 @@ export default function App() {
       : null;
     const childProjects = structure.projects.filter((p) => p.parent_project_id === project.id);
     const sections = structure.sections.filter((s) => s.project_id === project.id);
-    const unsectioned = tasks.filter((t) => !t.section_id);
+    const activeSectionIds = new Set(sections.map((s) => s.id));
+    const unsectioned = tasks.filter(
+      (t) => !t.section_id || !activeSectionIds.has(t.section_id),
+    );
     const isTopLevel = !project.parent_project_id;
+    const isSomedayProject = project.schedule_state === "someday";
 
     return (
       <div className="max-w-[760px] mx-auto">
@@ -730,13 +739,21 @@ export default function App() {
             </button>
           )}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2.5 flex-wrap">
               <ProgressRing
                 done={project.progress_done}
                 total={project.progress_total}
                 size={20}
               />
               <h1 className="paper-heading text-[24px] font-semibold">{project.name}</h1>
+              {isSomedayProject && (
+                <span
+                  className="text-xs px-2 py-0.5 rounded"
+                  style={{ backgroundColor: "var(--p4-soft)", color: "var(--ink-secondary)" }}
+                >
+                  Algum dia
+                </span>
+              )}
               {project.deadline && (
                 <span
                   className="inline-flex items-center gap-1 text-xs tabular px-2 py-0.5 rounded"
@@ -748,7 +765,22 @@ export default function App() {
               )}
             </div>
 
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex items-center gap-2 text-xs flex-wrap">
+              <button
+                type="button"
+                onClick={() =>
+                  void runAction(async () => {
+                    await api.updateProject(project.id, {
+                      schedule_state: isSomedayProject ? "anytime" : "someday",
+                    });
+                    await refresh();
+                  })
+                }
+                className="px-2 py-1 rounded border border-[var(--hairline)] cursor-pointer hover:bg-[var(--paper-hover)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                {isSomedayProject ? "Ativar projeto" : "Estacionar em Algum dia"}
+              </button>
               {isTopLevel && (
                 <button
                   type="button"
@@ -780,6 +812,60 @@ export default function App() {
                 Concluir projeto
               </button>
             </div>
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs">
+            {project.tags.map((tag) => (
+              <span
+                key={tag.id}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded"
+                style={{ backgroundColor: "var(--p4-soft)", color: "var(--ink-secondary)" }}
+              >
+                @{tag.name}
+                <button
+                  type="button"
+                  aria-label={`Remover tag ${tag.name}`}
+                  onClick={() =>
+                    void runAction(async () => {
+                      const next = project.tags
+                        .map((t) => t.name)
+                        .filter((n) => n !== tag.name);
+                      await api.updateProject(project.id, { tag_names: next });
+                      await refresh();
+                    })
+                  }
+                  className="cursor-pointer opacity-70 hover:opacity-100"
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = newProjectTag.trim().replace(/^@/, "");
+                if (!clean) return;
+                void runAction(async () => {
+                  const next = Array.from(
+                    new Set([...project.tags.map((t) => t.name), clean]),
+                  );
+                  await api.updateProject(project.id, { tag_names: next });
+                  setNewProjectTag("");
+                  await refresh();
+                });
+              }}
+              className="inline-flex items-center"
+            >
+              <input
+                type="text"
+                value={newProjectTag}
+                onChange={(e) => setNewProjectTag(e.target.value)}
+                placeholder="+ @tag do projeto"
+                aria-label="Adicionar tag ao projeto"
+                className="w-32 px-1.5 py-0.5 rounded bg-transparent border border-transparent focus:border-[var(--hairline)] outline-none"
+                style={{ color: "var(--ink-muted)" }}
+              />
+            </form>
           </div>
         </header>
 
@@ -928,7 +1014,10 @@ export default function App() {
       trash.tasks.length +
       trash.projects.length +
       trash.areas.length +
+      trash.sections.length +
+      trash.checklist_items.length +
       trash.habits.length +
+      trash.habit_checkins.length +
       trash.countdowns.length;
 
     return (
@@ -1083,19 +1172,24 @@ export default function App() {
                     }}
                   >
                     <span className="text-sm">{p.name}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void runAction(async () => {
-                          await api.restoreProject(p.id);
-                          await refresh();
-                        })
-                      }
-                      className="text-xs px-2 py-0.5 rounded cursor-pointer"
-                      style={{ color: "var(--accent)" }}
-                    >
-                      Restaurar
-                    </button>
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runAction(async () => {
+                            await api.restoreProject(p.id);
+                            await refresh();
+                          })
+                        }
+                        className="px-2 py-0.5 rounded cursor-pointer"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        Restaurar
+                      </button>
+                      {renderConfirmButton(`purge-p:${p.id}`, "Apagar", async () => {
+                        await api.purgeProject(p.id);
+                      })}
+                    </div>
                   </div>
                 ))}
               </section>
@@ -1116,19 +1210,140 @@ export default function App() {
                     }}
                   >
                     <span className="text-sm">{a.name}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void runAction(async () => {
-                          await api.restoreArea(a.id);
-                          await refresh();
-                        })
-                      }
-                      className="text-xs px-2 py-0.5 rounded cursor-pointer"
-                      style={{ color: "var(--accent)" }}
-                    >
-                      Restaurar
-                    </button>
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runAction(async () => {
+                            await api.restoreArea(a.id);
+                            await refresh();
+                          })
+                        }
+                        className="px-2 py-0.5 rounded cursor-pointer"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        Restaurar
+                      </button>
+                      {renderConfirmButton(`purge-a:${a.id}`, "Apagar", async () => {
+                        await api.purgeArea(a.id);
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </section>
+            )}
+
+            {trash.sections.length > 0 && (
+              <section className="space-y-1">
+                <h2 className="text-xs font-semibold mb-1.5" style={{ color: "var(--ink-muted)" }}>
+                  Seções
+                </h2>
+                {trash.sections.map((s) => (
+                  <div
+                    key={s.id}
+                    className="flex items-center justify-between px-3 py-2 rounded-md border"
+                    style={{
+                      backgroundColor: "var(--paper-sheet)",
+                      borderColor: "var(--hairline)",
+                    }}
+                  >
+                    <span className="text-sm">{s.name}</span>
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runAction(async () => {
+                            await api.restoreSection(s.id);
+                            await refresh();
+                          })
+                        }
+                        className="px-2 py-0.5 rounded cursor-pointer"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        Restaurar
+                      </button>
+                      {renderConfirmButton(`purge-s:${s.id}`, "Apagar", async () => {
+                        await api.purgeSection(s.id);
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </section>
+            )}
+
+            {trash.checklist_items.length > 0 && (
+              <section className="space-y-1">
+                <h2 className="text-xs font-semibold mb-1.5" style={{ color: "var(--ink-muted)" }}>
+                  Passos de checklist
+                </h2>
+                {trash.checklist_items.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between px-3 py-2 rounded-md border"
+                    style={{
+                      backgroundColor: "var(--paper-sheet)",
+                      borderColor: "var(--hairline)",
+                    }}
+                  >
+                    <span className="text-sm">{item.title}</span>
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runAction(async () => {
+                            await api.restoreChecklistItem(item.id);
+                            await refresh();
+                          })
+                        }
+                        className="px-2 py-0.5 rounded cursor-pointer"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        Restaurar
+                      </button>
+                      {renderConfirmButton(`purge-cl:${item.id}`, "Apagar", async () => {
+                        await api.purgeChecklistItem(item.id);
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </section>
+            )}
+
+            {trash.habit_checkins.length > 0 && (
+              <section className="space-y-1">
+                <h2 className="text-xs font-semibold mb-1.5" style={{ color: "var(--ink-muted)" }}>
+                  Check-ins de hábitos
+                </h2>
+                {trash.habit_checkins.map((hc) => (
+                  <div
+                    key={hc.id}
+                    className="flex items-center justify-between px-3 py-2 rounded-md border"
+                    style={{
+                      backgroundColor: "var(--paper-sheet)",
+                      borderColor: "var(--hairline)",
+                    }}
+                  >
+                    <span className="text-sm tabular">
+                      {hc.date} ({hc.status})
+                    </span>
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runAction(async () => {
+                            await api.restoreHabitCheckin(hc.id);
+                            await refresh();
+                          })
+                        }
+                        className="px-2 py-0.5 rounded cursor-pointer"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        Restaurar
+                      </button>
+                      {renderConfirmButton(`purge-hc:${hc.id}`, "Apagar", async () => {
+                        await api.purgeHabitCheckin(hc.id);
+                      })}
+                    </div>
                   </div>
                 ))}
               </section>
@@ -1169,10 +1384,12 @@ export default function App() {
       defaultScheduleState = "anytime";
     }
 
-    const areaProjects =
+    const listedProjects =
       activeView.kind === "area"
         ? structure.projects.filter((p) => p.area_id === activeView.id && !p.parent_project_id)
-        : [];
+        : activeView.kind === "someday"
+          ? structure.projects.filter((p) => p.schedule_state === "someday")
+          : [];
 
     return (
       <div className="max-w-[760px] mx-auto">
@@ -1192,9 +1409,9 @@ export default function App() {
           </div>
         )}
 
-        {areaProjects.length > 0 && (
+        {listedProjects.length > 0 && (
           <div className="mb-6 grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {areaProjects.map((proj) => (
+            {listedProjects.map((proj) => (
               <button
                 key={proj.id}
                 type="button"
@@ -1215,7 +1432,7 @@ export default function App() {
           </div>
         )}
 
-        {tasks.length === 0 ? (
+        {tasks.length === 0 && listedProjects.length === 0 ? (
           <p className="py-16 text-center text-sm" style={{ color: "var(--ink-muted)" }}>
             Nenhuma tarefa por aqui.
           </p>

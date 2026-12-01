@@ -24,6 +24,8 @@ export interface Area {
   deleted_at: string | null;
 }
 
+export type ProjectScheduleState = "anytime" | "someday";
+
 export interface Project {
   id: string;
   name: string;
@@ -32,6 +34,8 @@ export interface Project {
   parent_project_id: string | null;
   deadline: string | null;
   status: ProjectStatus;
+  schedule_state: ProjectScheduleState;
+  tags: Tag[];
   position: number;
   progress_done: number;
   progress_total: number;
@@ -129,7 +133,10 @@ export interface TrashBundle {
   tasks: Task[];
   projects: Project[];
   areas: Area[];
+  sections: Section[];
+  checklist_items: ChecklistItem[];
   habits: Habit[];
+  habit_checkins: HabitCheckin[];
   countdowns: Countdown[];
 }
 

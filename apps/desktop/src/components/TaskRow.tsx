@@ -145,107 +145,104 @@ export const TaskRow: React.FC<TaskRowProps> = ({
 
   if (!expanded) {
     return (
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={onToggleExpand}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            onToggleExpand();
-          }
-        }}
-        className="group flex items-start gap-3 px-2.5 py-2 rounded-md cursor-pointer transition-colors hover:bg-[var(--paper-hover)]"
-      >
+      <div className="group flex items-start gap-3 px-2.5 py-2 rounded-md transition-colors hover:bg-[var(--paper-hover)]">
         <button
           type="button"
           disabled={toggling}
           onClick={(e) => void handleToggleComplete(e)}
-          aria-label={isCompleted ? "Reabrir tarefa" : "Concluir tarefa"}
+          aria-label={isCompleted ? `Reabrir ${task.title}` : `Concluir ${task.title}`}
           className="mt-0.5 w-[17px] h-[17px] rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors"
           style={{
-            border: `1.5px solid ${isCompleted ? "var(--accent)" : priorityColor[task.priority]}`,
-            backgroundColor: isCompleted ? "var(--accent)" : "transparent",
+            border: `1.5px solid ${isCompleted ? "var(--accent-bg)" : priorityColor[task.priority]}`,
+            backgroundColor: isCompleted ? "var(--accent-bg)" : "transparent",
             color: "#ffffff",
           }}
         >
           {isCompleted && <CheckIcon className="w-2.5 h-2.5" />}
         </button>
 
-        <div className="flex-1 min-w-0">
-          <div className="flex items-baseline gap-2 flex-wrap">
-            <span
-              className={isCompleted ? "line-through opacity-55" : ""}
-              style={{ color: "var(--ink)" }}
-            >
-              {task.title}
-            </span>
-
-            {task.tags.map((tag) => (
+        <button
+          type="button"
+          onClick={onToggleExpand}
+          aria-expanded={false}
+          aria-label={`Abrir detalhes de ${task.title}`}
+          className="flex-1 min-w-0 flex items-start justify-between gap-3 text-left cursor-pointer bg-transparent border-0 p-0"
+        >
+          <div className="flex-1 min-w-0">
+            <div className="flex items-baseline gap-2 flex-wrap">
               <span
-                key={tag.id}
-                className="text-[11px] px-1.5 py-0.5 rounded"
-                style={{ backgroundColor: "var(--p4-soft)", color: "var(--ink-secondary)" }}
+                className={isCompleted ? "line-through opacity-55" : ""}
+                style={{ color: "var(--ink)" }}
               >
-                @{tag.name}
+                {task.title}
               </span>
-            ))}
+
+              {task.tags.map((tag) => (
+                <span
+                  key={tag.id}
+                  className="text-[11px] px-1.5 py-0.5 rounded"
+                  style={{ backgroundColor: "var(--p4-soft)", color: "var(--ink-secondary)" }}
+                >
+                  @{tag.name}
+                </span>
+              ))}
+            </div>
+
+            {(showProjectCrumb && project) || task.checklist.length > 0 ? (
+              <div
+                className="flex items-center gap-3 mt-0.5 text-xs"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                {showProjectCrumb && project && (
+                  <span>
+                    {parentProject ? `${parentProject.name} / ${project.name}` : project.name}
+                  </span>
+                )}
+                {task.checklist.length > 0 && (
+                  <span className="tabular">
+                    {checklistDone}/{task.checklist.length} passos
+                  </span>
+                )}
+              </div>
+            ) : null}
           </div>
 
-          {(showProjectCrumb && project) || task.checklist.length > 0 ? (
-            <div
-              className="flex items-center gap-3 mt-0.5 text-xs"
-              style={{ color: "var(--ink-muted)" }}
-            >
-              {showProjectCrumb && project && (
-                <span>
-                  {parentProject ? `${parentProject.name} / ${project.name}` : project.name}
-                </span>
-              )}
-              {task.checklist.length > 0 && (
-                <span className="tabular">
-                  {checklistDone}/{task.checklist.length} passos
-                </span>
-              )}
-            </div>
-          ) : null}
-        </div>
+          <div className="flex items-center gap-2.5 shrink-0 text-xs tabular mt-0.5">
+            {task.recurrence && (
+              <span style={{ color: "var(--ink-muted)" }} title="Recorrente">
+                <RepeatIcon />
+              </span>
+            )}
 
-        <div className="flex items-center gap-2.5 shrink-0 text-xs tabular mt-0.5">
-          {task.recurrence && (
-            <span style={{ color: "var(--ink-muted)" }} title="Recorrente">
-              <RepeatIcon />
-            </span>
-          )}
+            {task.time_block && (
+              <span className="inline-flex items-center gap-1" style={{ color: "var(--accent)" }}>
+                <ClockIcon />
+                {formatTimeBlock(task.time_block.start_minute, task.time_block.duration_minutes)}
+              </span>
+            )}
 
-          {task.time_block && (
-            <span className="inline-flex items-center gap-1" style={{ color: "var(--accent)" }}>
-              <ClockIcon />
-              {formatTimeBlock(task.time_block.start_minute, task.time_block.duration_minutes)}
-            </span>
-          )}
+            {task.planned_date && (
+              <span
+                style={{
+                  color: task.planned_date < todayIso ? "var(--p1)" : "var(--ink-secondary)",
+                }}
+              >
+                {formatShortDate(task.planned_date, todayIso)}
+              </span>
+            )}
 
-          {task.planned_date && (
-            <span
-              style={{
-                color: task.planned_date < todayIso ? "var(--p1)" : "var(--ink-secondary)",
-              }}
-            >
-              {formatShortDate(task.planned_date, todayIso)}
-            </span>
-          )}
-
-          {task.deadline && (
-            <span
-              className="inline-flex items-center gap-1"
-              style={{ color: deadlineUrgent ? "var(--p1)" : "var(--p3)" }}
-              title="Prazo externo"
-            >
-              <FlagIcon />
-              {formatShortDate(task.deadline, todayIso)}
-            </span>
-          )}
-        </div>
+            {task.deadline && (
+              <span
+                className="inline-flex items-center gap-1"
+                style={{ color: deadlineUrgent ? "var(--p1)" : "var(--p3)" }}
+                title="Prazo externo"
+              >
+                <FlagIcon />
+                {formatShortDate(task.deadline, todayIso)}
+              </span>
+            )}
+          </div>
+        </button>
       </div>
     );
   }

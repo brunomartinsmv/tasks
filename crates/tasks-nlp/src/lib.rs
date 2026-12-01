@@ -64,7 +64,10 @@ pub fn parse_with_ignored_raws(
     ignored_raws: &[String],
 ) -> ParsedInput {
     let words = tokenize(input);
+    // `used` blocks words from being re-parsed by later passes (including escaped literal spans).
+    // `removed` tracks only words actually converted into structured tokens and stripped from `clean_title`.
     let mut used = vec![false; words.len()];
+    let mut removed = vec![false; words.len()];
     let mut spans: Vec<TokenSpan> = Vec::new();
 
     let mut planned_date: Option<NaiveDate> = None;
@@ -93,22 +96,29 @@ pub fn parse_with_ignored_raws(
                 && let Some((date, consumed)) = parse_date_at(&words, &used, i + 1, today, true)
             {
                 let end_idx = i + consumed;
-                if !is_ignored(words[i].start, words[end_idx].end) {
+                if is_ignored(words[i].start, words[end_idx].end) {
+                    // Reserve the entire ignored compound span as literal so Pass 4 cannot re-parse sub-tokens.
                     for flag in &mut used[i..=end_idx] {
                         *flag = true;
                     }
-                    deadline = Some(date);
-                    push_span(
-                        &mut spans,
-                        input,
-                        words[i].start,
-                        words[end_idx].end,
-                        TokenKind::Deadline,
-                        format!("Prazo {}", format_short_date(date, today)),
-                    );
                     i = end_idx + 1;
                     continue;
                 }
+                for idx in i..=end_idx {
+                    used[idx] = true;
+                    removed[idx] = true;
+                }
+                deadline = Some(date);
+                push_span(
+                    &mut spans,
+                    input,
+                    words[i].start,
+                    words[end_idx].end,
+                    TokenKind::Deadline,
+                    format!("Prazo {}", format_short_date(date, today)),
+                );
+                i = end_idx + 1;
+                continue;
             }
         }
         i += 1;
@@ -122,29 +132,39 @@ pub fn parse_with_ignored_raws(
             && let Some((rule, label, consumed)) = parse_recurrence_at(&words, &used, i, today)
         {
             let end_idx = i + consumed - 1;
-            if !is_ignored(words[i].start, words[end_idx].end) {
+            if is_ignored(words[i].start, words[end_idx].end) {
                 for flag in &mut used[i..=end_idx] {
                     *flag = true;
                 }
-                recurrence = Some(rule);
-                push_span(
-                    &mut spans,
-                    input,
-                    words[i].start,
-                    words[end_idx].end,
-                    TokenKind::Recurrence,
-                    label,
-                );
                 i = end_idx + 1;
                 continue;
             }
+            for idx in i..=end_idx {
+                used[idx] = true;
+                removed[idx] = true;
+            }
+            recurrence = Some(rule);
+            push_span(
+                &mut spans,
+                input,
+                words[i].start,
+                words[end_idx].end,
+                TokenKind::Recurrence,
+                label,
+            );
+            i = end_idx + 1;
+            continue;
         }
         i += 1;
     }
 
     // Pass 3: Priority, Project (#...), Section (/...), Tags (@...)
     for idx in 0..words.len() {
-        if used[idx] || is_ignored(words[idx].start, words[idx].end) {
+        if used[idx] {
+            continue;
+        }
+        if is_ignored(words[idx].start, words[idx].end) {
+            used[idx] = true;
             continue;
         }
         let raw_trimmed = trim_trailing_punct(words[idx].text);
@@ -160,6 +180,7 @@ pub fn parse_with_ignored_raws(
             };
             if let Some(p) = parsed_prio {
                 used[idx] = true;
+                removed[idx] = true;
                 priority = Some(p);
                 push_span(
                     &mut spans,
@@ -184,6 +205,7 @@ pub fn parse_with_ignored_raws(
             // Require at least one alphabetic character in the first segment so `#42` stays literal!
             if !segments.is_empty() && segments[0].chars().any(char::is_alphabetic) {
                 used[idx] = true;
+                removed[idx] = true;
                 let label = format!("#{}", segments.join("/"));
                 project_path = Some(segments);
                 push_span(
@@ -205,6 +227,7 @@ pub fn parse_with_ignored_raws(
                 let name = trim_trailing_punct(strip_quotes(body)).trim().to_string();
                 if !name.is_empty() && name.chars().any(char::is_alphabetic) {
                     used[idx] = true;
+                    removed[idx] = true;
                     let label = format!("/{name}");
                     section_name = Some(name);
                     push_span(
@@ -226,6 +249,7 @@ pub fn parse_with_ignored_raws(
                 .to_string();
             if !name.is_empty() {
                 used[idx] = true;
+                removed[idx] = true;
                 let lower_name = name.to_lowercase();
                 if !tags.iter().any(|t| t.to_lowercase() == lower_name) {
                     tags.push(name.clone());
@@ -255,22 +279,28 @@ pub fn parse_with_ignored_raws(
                 );
             if let Some((date, consumed)) = parse_date_at(&words, &used, i, today, has_date_prep) {
                 let end_idx = i + consumed - 1;
-                if !is_ignored(words[i].start, words[end_idx].end) {
+                if is_ignored(words[i].start, words[end_idx].end) {
                     for flag in &mut used[i..=end_idx] {
                         *flag = true;
                     }
-                    planned_date = Some(date);
-                    push_span(
-                        &mut spans,
-                        input,
-                        words[i].start,
-                        words[end_idx].end,
-                        TokenKind::PlannedDate,
-                        format_short_date(date, today),
-                    );
                     i = end_idx + 1;
                     continue;
                 }
+                for idx in i..=end_idx {
+                    used[idx] = true;
+                    removed[idx] = true;
+                }
+                planned_date = Some(date);
+                push_span(
+                    &mut spans,
+                    input,
+                    words[i].start,
+                    words[end_idx].end,
+                    TokenKind::PlannedDate,
+                    format_short_date(date, today),
+                );
+                i = end_idx + 1;
+                continue;
             }
         }
         i += 1;
@@ -288,35 +318,42 @@ pub fn parse_with_ignored_raws(
                 );
             if let Some((tb, consumed)) = parse_time_block_at(&words, &used, i, has_time_prep) {
                 let end_idx = i + consumed - 1;
-                if !is_ignored(words[i].start, words[end_idx].end) {
+                if is_ignored(words[i].start, words[end_idx].end) {
                     for flag in &mut used[i..=end_idx] {
                         *flag = true;
                     }
-                    time_block = Some(tb);
-                    push_span(
-                        &mut spans,
-                        input,
-                        words[i].start,
-                        words[end_idx].end,
-                        TokenKind::TimeBlock,
-                        format_time_block(tb),
-                    );
                     i = end_idx + 1;
                     continue;
                 }
+                for idx in i..=end_idx {
+                    used[idx] = true;
+                    removed[idx] = true;
+                }
+                time_block = Some(tb);
+                push_span(
+                    &mut spans,
+                    input,
+                    words[i].start,
+                    words[end_idx].end,
+                    TokenKind::TimeBlock,
+                    format_time_block(tb),
+                );
+                i = end_idx + 1;
+                continue;
             }
         }
         i += 1;
     }
 
-    if time_block.is_some() && planned_date.is_none() {
-        planned_date = Some(today);
-    }
-
+    // Resolve recurrence first occurrence BEFORE falling back to `today` for standalone time blocks.
     if let Some(ref rule) = recurrence
         && planned_date.is_none()
     {
         planned_date = Some(first_date_for_recurrence(rule, today));
+    }
+
+    if time_block.is_some() && planned_date.is_none() {
+        planned_date = Some(today);
     }
 
     spans.sort_by_key(|s| s.start);
@@ -324,7 +361,7 @@ pub fn parse_with_ignored_raws(
     let clean_title = words
         .iter()
         .enumerate()
-        .filter(|(idx, _)| !used[*idx])
+        .filter(|(idx, _)| !removed[*idx])
         .map(|(_, w)| w.text)
         .collect::<Vec<_>>()
         .join(" ");
@@ -432,12 +469,13 @@ fn split_project_segments(body: &str) -> Vec<String> {
 fn normalize_word(raw: &str) -> String {
     trim_trailing_punct(raw)
         .chars()
+        .filter(|c| !matches!(c, '\u{0300}'..='\u{036F}'))
         .map(|c| match c.to_lowercase().next().unwrap_or(c) {
-            'á' | 'à' | 'â' | 'ã' => 'a',
-            'é' | 'ê' => 'e',
-            'í' => 'i',
-            'ó' | 'ô' | 'õ' => 'o',
-            'ú' => 'u',
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
             'ç' => 'c',
             other => other,
         })
@@ -1100,5 +1138,50 @@ mod tests {
         assert_eq!(escaped.clean_title, "Comprar livro sobre amanhã");
         assert_eq!(escaped.planned_date, None);
         assert_eq!(escaped.priority, Some(Priority::P2));
+    }
+
+    #[test]
+    fn recurrence_weekday_not_overwritten_by_time_block() {
+        let tuesday = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let parsed = parse("Ler toda sexta 14h", tuesday, &[]);
+        assert_eq!(parsed.clean_title, "Ler");
+        assert_eq!(
+            parsed.planned_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 4).unwrap())
+        );
+        assert_eq!(
+            parsed.time_block,
+            Some(TimeBlock {
+                start_minute: 14 * 60,
+                duration_minutes: 30
+            })
+        );
+    }
+
+    #[test]
+    fn ignored_compound_deadline_keeps_all_words_literal() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let input = "📚 ação prazo amanhã";
+        let escaped =
+            parse_with_ignored_raws(input, today, &[], &["prazo amanhã".to_string()]);
+        assert_eq!(escaped.clean_title, "📚 ação prazo amanhã");
+        assert_eq!(escaped.deadline, None);
+        assert_eq!(escaped.planned_date, None);
+        assert!(escaped.spans.is_empty());
+    }
+
+    #[test]
+    fn recognizes_decomposed_nfd_accents() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        // `amanha` + combining tilde U+0303
+        let input = "Estudar amanha\u{0303}";
+        let parsed = parse(input, today, &[]);
+        assert_eq!(parsed.clean_title, "Estudar");
+        assert_eq!(
+            parsed.planned_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 2).unwrap())
+        );
+        assert_eq!(parsed.spans.len(), 1);
+        assert_eq!(&input[parsed.spans[0].start..parsed.spans[0].end], "amanha\u{0303}");
     }
 }

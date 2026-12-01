@@ -46,6 +46,7 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
   const [repeatYearly, setRepeatYearly] = useState(false);
   const [pinned, setPinned] = useState(true);
   const [linkValue, setLinkValue] = useState("");
+  const [linkFilter, setLinkFilter] = useState("");
 
   const projectsWithDeadlines = structure.projects.filter((p) => p.deadline !== null);
 
@@ -122,8 +123,18 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
           />
 
           <div className="flex flex-wrap items-center gap-4 text-xs">
-            <label className="inline-flex items-center gap-1.5">
+            <label className="inline-flex items-center gap-1.5 flex-wrap">
               <span style={{ color: "var(--ink-muted)" }}>Origem</span>
+              {tasksWithDeadlines.length > 15 && (
+                <input
+                  type="search"
+                  value={linkFilter}
+                  onChange={(e) => setLinkFilter(e.target.value)}
+                  placeholder="Filtrar tarefa..."
+                  aria-label="Filtrar tarefas com prazo"
+                  className="rounded px-2 py-1 bg-transparent border border-[var(--hairline)] w-32"
+                />
+              )}
               <select
                 value={linkValue}
                 onChange={(e) => handleLinkChange(e.target.value)}
@@ -141,11 +152,18 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
                 )}
                 {tasksWithDeadlines.length > 0 && (
                   <optgroup label="Espelhar Prazo de Tarefa">
-                    {tasksWithDeadlines.slice(0, 30).map((t) => (
-                      <option key={t.id} value={`t:${t.id}`}>
-                        {t.title} ({t.deadline})
-                      </option>
-                    ))}
+                    {tasksWithDeadlines
+                      .filter(
+                        (t) =>
+                          !linkFilter.trim() ||
+                          t.title.toLowerCase().includes(linkFilter.trim().toLowerCase()) ||
+                          linkValue === `t:${t.id}`,
+                      )
+                      .map((t) => (
+                        <option key={t.id} value={`t:${t.id}`}>
+                          {t.title} ({t.deadline})
+                        </option>
+                      ))}
                   </optgroup>
                 )}
               </select>

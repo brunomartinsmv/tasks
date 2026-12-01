@@ -78,10 +78,10 @@ Para acessar a interface pelo navegador de outra máquina na rede local ou Tails
 
 ```bash
 cd apps/desktop && npm run build && cd ../..
-cargo run --bin tasks-preview -- --bind 0.0.0.0:1421
+cargo run --bin tasks-preview -- --bind 0.0.0.0:1421 --allow-host <SEU_IP_LAN_OU_TAILSCALE>
 ```
 
-Em modo de rede (`--bind` fora de `127.0.0.1`), o servidor exige o token exibido no terminal via fragmento `#token=...` na URL e valida cabeçalhos `Host`, `Origin` e `X-Tasks-Token`. A purga permanente da Lixeira fica desabilitada por padrão no preview (habilitável explicitamente com `TASKS_PREVIEW_ALLOW_PURGE=1`).
+Também é possível configurar via variáveis de ambiente (`TASKS_PREVIEW_BIND` e `TASKS_PREVIEW_ALLOWED_HOSTS`). Em modo de rede (bind fora de `127.0.0.1`), o servidor exibe no terminal o link com `#token=...` e valida cabeçalhos `Host`, `Origin` e `X-Tasks-Token` com um pool fixo de workers. A purga permanente da Lixeira fica desabilitada por padrão no preview (habilitável explicitamente com `TASKS_PREVIEW_ALLOW_PURGE=1`).
 
 ### 4. Conectar o servidor MCP local no T3 Code
 

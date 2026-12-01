@@ -171,6 +171,30 @@ pub struct Area {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectScheduleState {
+    #[default]
+    Anytime,
+    Someday,
+}
+
+impl ProjectScheduleState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProjectScheduleState::Anytime => "anytime",
+            ProjectScheduleState::Someday => "someday",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "someday" => ProjectScheduleState::Someday,
+            _ => ProjectScheduleState::Anytime,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
@@ -180,6 +204,8 @@ pub struct Project {
     pub parent_project_id: Option<String>,
     pub deadline: Option<NaiveDate>,
     pub status: ProjectStatus,
+    pub schedule_state: ProjectScheduleState,
+    pub tags: Vec<Tag>,
     pub position: i64,
     pub progress_done: usize,
     pub progress_total: usize,
@@ -286,7 +312,10 @@ pub struct TrashBundle {
     pub tasks: Vec<Task>,
     pub projects: Vec<Project>,
     pub areas: Vec<Area>,
+    pub sections: Vec<Section>,
+    pub checklist_items: Vec<ChecklistItem>,
     pub habits: Vec<Habit>,
+    pub habit_checkins: Vec<HabitCheckin>,
     pub countdowns: Vec<Countdown>,
 }
 
@@ -342,6 +371,9 @@ pub struct CreateProjectInput {
     pub area_id: Option<String>,
     pub parent_project_id: Option<String>,
     pub deadline: Option<NaiveDate>,
+    pub schedule_state: Option<ProjectScheduleState>,
+    #[serde(default)]
+    pub tag_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -354,6 +386,8 @@ pub struct UpdateProjectInput {
     pub parent_project_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub deadline: Option<Option<NaiveDate>>,
+    pub schedule_state: Option<ProjectScheduleState>,
+    pub tag_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

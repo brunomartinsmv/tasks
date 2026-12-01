@@ -73,6 +73,10 @@ fn main() {
     }
 }
 
+fn is_valid_jsonrpc_id(v: &Value) -> bool {
+    v.is_string() || v.is_number() || v.is_null()
+}
+
 pub fn handle_message(store: &TaskStore, msg: &Value) -> Option<Value> {
     if !msg.is_object() {
         return Some(json!({
@@ -82,19 +86,50 @@ pub fn handle_message(store: &TaskStore, msg: &Value) -> Option<Value> {
         }));
     }
 
-    let id = msg.get("id").cloned();
-    let Some(method) = msg.get("method").and_then(Value::as_str) else {
-        return id.map(|req_id| {
-            json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32600, "message": "Invalid Request: missing method" }
-            })
-        });
+    let raw_id = msg.get("id");
+    if let Some(id_val) = raw_id
+        && !is_valid_jsonrpc_id(id_val)
+    {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32600, "message": "Invalid Request: id must be string, number, or null" }
+        }));
+    }
+    let id = raw_id.cloned();
+
+    if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(Value::Null),
+            "error": { "code": -32600, "message": "Invalid Request: jsonrpc must be \"2.0\"" }
+        }));
+    }
+
+    let Some(method) = msg
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(Value::Null),
+            "error": { "code": -32600, "message": "Invalid Request: missing or invalid method" }
+        }));
     };
+
+    if let Some(p) = msg.get("params")
+        && !(p.is_object() || p.is_array())
+    {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(Value::Null),
+            "error": { "code": -32600, "message": "Invalid Request: params must be an object or array" }
+        }));
+    }
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    // Notifications carry no `id` and must not produce a response.
+    // Valid JSON-RPC 2.0 notifications carry no `id` and must not produce a response.
     let id = id?;
 
     let result = match method {
@@ -481,6 +516,38 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "section": section }))
         }
+        "soft_delete_section" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            store.soft_delete_section(id).map_err(|e| e.to_string())?;
+            Ok(json!({ "moved_to_trash": true, "section_id": id }))
+        }
+        "restore_section" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let section = store.restore_section(id).map_err(|e| e.to_string())?;
+            Ok(json!({ "section": section }))
+        }
+        "restore_checklist_item" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let item = store.restore_checklist_item(id).map_err(|e| e.to_string())?;
+            Ok(json!({ "item": item }))
+        }
+        "restore_habit_checkin" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let checkin = store.restore_habit_checkin(id).map_err(|e| e.to_string())?;
+            Ok(json!({ "checkin": checkin }))
+        }
         "complete_project" => {
             let id = args
                 .get("id")
@@ -491,7 +558,7 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let project = store
-                .complete_project(id, complete_children)
+                .complete_project_at(id, complete_children, real_today)
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "project": project }))
         }
@@ -795,6 +862,10 @@ fn is_known_tool(name: &str) -> bool {
             | "soft_delete_project"
             | "restore_project"
             | "create_section"
+            | "soft_delete_section"
+            | "restore_section"
+            | "restore_checklist_item"
+            | "restore_habit_checkin"
             | "complete_project"
             | "get_eisenhower_matrix"
             | "list_habits"
@@ -1010,7 +1081,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "create_project",
-            "description": "Cria um Projeto finito (solto, dentro de uma Área ou como Projeto filho de no máximo 1 nível).",
+            "description": "Cria um Projeto finito (solto, dentro de uma Área ou como Projeto filho de no máximo 1 nível), com suporte a tags e estado Algum dia.",
             "inputSchema": {
                 "type": "object",
                 "required": ["name"],
@@ -1019,13 +1090,15 @@ fn tool_definitions() -> Value {
                     "notes": { "type": "string" },
                     "area_id": { "type": "string" },
                     "parent_project_id": { "type": "string" },
-                    "deadline": { "type": "string", "description": "YYYY-MM-DD" }
+                    "deadline": { "type": "string", "description": "YYYY-MM-DD" },
+                    "schedule_state": { "type": "string", "enum": ["anytime", "someday"] },
+                    "tag_names": { "type": "array", "items": { "type": "string" } }
                 }
             }
         },
         {
             "name": "update_project",
-            "description": "Atualiza um Projeto (nome, notas, área, projeto pai respeitando 1 nível ou prazo).",
+            "description": "Atualiza um Projeto (nome, notas, área, projeto pai respeitando 1 nível, prazo, estado Algum dia ou tags).",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
@@ -1035,7 +1108,9 @@ fn tool_definitions() -> Value {
                     "notes": { "type": "string" },
                     "area_id": { "type": ["string", "null"] },
                     "parent_project_id": { "type": ["string", "null"] },
-                    "deadline": { "type": ["string", "null"] }
+                    "deadline": { "type": ["string", "null"] },
+                    "schedule_state": { "type": "string", "enum": ["anytime", "someday"] },
+                    "tag_names": { "type": "array", "items": { "type": "string" } }
                 }
             }
         },
@@ -1067,6 +1142,42 @@ fn tool_definitions() -> Value {
                     "project_id": { "type": "string" },
                     "name": { "type": "string" }
                 }
+            }
+        },
+        {
+            "name": "soft_delete_section",
+            "description": "Move uma Seção para a Lixeira preservando o vínculo das tarefas para restauração.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "restore_section",
+            "description": "Restaura uma Seção da Lixeira.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "restore_checklist_item",
+            "description": "Restaura um passo de Checklist da Lixeira.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "restore_habit_checkin",
+            "description": "Restaura um Check-in de Hábito da Lixeira.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string" } }
             }
         },
         {
@@ -1517,5 +1628,37 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Data inválida"));
+    }
+
+    #[test]
+    fn mcp_rejects_invalid_jsonrpc_envelopes() {
+        let store = TaskStore::open_in_memory().unwrap();
+
+        let no_version = handle_message(&store, &json!({ "id": 1, "method": "ping" })).unwrap();
+        assert_eq!(no_version["error"]["code"], -32600);
+
+        let empty_obj = handle_message(&store, &json!({})).unwrap();
+        assert_eq!(empty_obj["error"]["code"], -32600);
+
+        let bad_id = handle_message(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": true, "method": "ping" }),
+        )
+        .unwrap();
+        assert_eq!(bad_id["error"]["code"], -32600);
+
+        let bad_params = handle_message(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping", "params": 42 }),
+        )
+        .unwrap();
+        assert_eq!(bad_params["error"]["code"], -32600);
+
+        // Valid JSON-RPC 2.0 notification (no `id`) returns None.
+        let notif = handle_message(
+            &store,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        );
+        assert!(notif.is_none());
     }
 }

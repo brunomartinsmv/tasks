@@ -5,7 +5,7 @@ use rusqlite::Connection;
 
 use crate::error::{DomainError, DomainResult};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 pub fn default_db_path() -> DomainResult<PathBuf> {
     if let Ok(override_path) = std::env::var("TASKS_DB_PATH") {
@@ -87,6 +87,10 @@ fn configure_and_migrate(conn: &Connection) -> DomainResult<()> {
             migrate_v3_to_v4(conn)?;
             conn.execute_batch("PRAGMA user_version = 4;")?;
         }
+        if user_version < 5 {
+            migrate_v4_to_v5(conn)?;
+            conn.execute_batch("PRAGMA user_version = 5;")?;
+        }
         Ok(())
     })();
 
@@ -154,6 +158,53 @@ fn migrate_v3_to_v4(conn: &Connection) -> DomainResult<()> {
     add_column_if_missing(conn, "tasks", "spawned_next_id", "TEXT")?;
     conn.execute(
         "UPDATE meta SET value = '4' WHERE key = 'schema_version'",
+        [],
+    )?;
+    Ok(())
+}
+
+fn migrate_v4_to_v5(conn: &Connection) -> DomainResult<()> {
+    // Project schedule state (`anytime` vs `someday`) and project tags per CONTEXT.md domain model.
+    add_column_if_missing(
+        conn,
+        "projects",
+        "schedule_state",
+        "TEXT NOT NULL DEFAULT 'anytime'",
+    )?;
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS project_tags (
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+            PRIMARY KEY (project_id, tag_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_project_tags_tag ON project_tags(tag_id);
+        ",
+    )?;
+
+    // Backfill `spawned_next_id` on pre-v4 completed recurring tasks when a single unambiguous successor exists.
+    conn.execute(
+        "UPDATE tasks
+         SET spawned_next_id = (
+             SELECT succ.id
+             FROM tasks AS succ
+             WHERE succ.id != tasks.id
+               AND succ.title = tasks.title
+               AND succ.recurrence_json = tasks.recurrence_json
+               AND COALESCE(succ.project_id, '') = COALESCE(tasks.project_id, '')
+               AND COALESCE(succ.area_id, '') = COALESCE(tasks.area_id, '')
+               AND succ.created_at >= COALESCE(tasks.completed_at, tasks.updated_at)
+             ORDER BY succ.created_at ASC
+             LIMIT 1
+         )
+         WHERE status = 'completed'
+           AND recurrence_json IS NOT NULL
+           AND spawned_next_id IS NULL",
+        [],
+    )?;
+
+    conn.execute(
+        "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
         [],
     )?;
     Ok(())

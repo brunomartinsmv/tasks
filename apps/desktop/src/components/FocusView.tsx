@@ -58,6 +58,7 @@ export const FocusView: React.FC<FocusViewProps> = ({
 }) => {
   const [mode, setMode] = useState<FocusMode>("pomodoro");
   const [targetValue, setTargetValue] = useState<string>("");
+  const [targetFilter, setTargetFilter] = useState<string>("");
   const [editingSettings, setEditingSettings] = useState(false);
   const [draftSettings, setDraftSettings] = useState<FocusSettings>(overview.settings);
 
@@ -258,31 +259,50 @@ export const FocusView: React.FC<FocusViewProps> = ({
               </button>
             </div>
 
-            <select
-              value={targetValue}
-              onChange={(e) => setTargetValue(e.target.value)}
-              className="text-xs rounded-md px-2.5 py-1.5 border border-[var(--hairline)] bg-transparent max-w-[300px]"
-            >
-              <option value="">Sessão livre (sem vínculo)</option>
-              {openTasks.length > 0 && (
-                <optgroup label="Tarefas abertas">
-                  {openTasks.slice(0, 40).map((t) => (
-                    <option key={t.id} value={`t:${t.id}`}>
-                      {t.title}
-                    </option>
-                  ))}
-                </optgroup>
+            <div className="flex items-center gap-2 flex-wrap">
+              {openTasks.length > 15 && (
+                <input
+                  type="search"
+                  value={targetFilter}
+                  onChange={(e) => setTargetFilter(e.target.value)}
+                  placeholder="Filtrar tarefa..."
+                  aria-label="Filtrar tarefa para sessão de foco"
+                  className="text-xs rounded-md px-2 py-1.5 border border-[var(--hairline)] bg-transparent w-36"
+                />
               )}
-              {habits.length > 0 && (
-                <optgroup label="Hábitos">
-                  {habits.map((h) => (
-                    <option key={h.habit.id} value={`h:${h.habit.id}`}>
-                      {h.habit.name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-            </select>
+              <select
+                value={targetValue}
+                onChange={(e) => setTargetValue(e.target.value)}
+                className="text-xs rounded-md px-2.5 py-1.5 border border-[var(--hairline)] bg-transparent max-w-[300px]"
+              >
+                <option value="">Sessão livre (sem vínculo)</option>
+                {openTasks.length > 0 && (
+                  <optgroup label="Tarefas abertas">
+                    {openTasks
+                      .filter(
+                        (t) =>
+                          !targetFilter.trim() ||
+                          t.title.toLowerCase().includes(targetFilter.trim().toLowerCase()) ||
+                          targetValue === `t:${t.id}`,
+                      )
+                      .map((t) => (
+                        <option key={t.id} value={`t:${t.id}`}>
+                          {t.title}
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
+                {habits.length > 0 && (
+                  <optgroup label="Hábitos">
+                    {habits.map((h) => (
+                      <option key={h.habit.id} value={`h:${h.habit.id}`}>
+                        {h.habit.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </div>
           </div>
         )}
 
