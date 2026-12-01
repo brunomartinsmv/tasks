@@ -49,14 +49,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
           TAG="${GITHUB_REF_NAME:-dev}"
           mkdir -p release-assets
 
-          DMG_PATH="$(find target apps/desktop/src-tauri/target -path '*/release/bundle/dmg/*.dmg' 2>/dev/null | head -n 1)"
-          APP_PATH="$(find target apps/desktop/src-tauri/target -maxdepth 5 -path '*/release/bundle/macos/*.app' 2>/dev/null | head -n 1)"
+          DMGS=(target/release/bundle/dmg/*.dmg apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg)
+          APPS=(target/release/bundle/macos/*.app apps/desktop/src-tauri/target/release/bundle/macos/*.app)
+          DMG_PATH="${DMGS[0]:-}"
+          APP_PATH="${APPS[0]:-}"
 
           if [[ -z "${DMG_PATH}" ]]; then
             echo "Erro: .dmg não encontrado após tauri build" >&2
+            find target -maxdepth 5 2>/dev/null || true
             exit 1
           fi
 
@@ -69,7 +73,7 @@ jobs:
           codesign --force --sign - target/release/tasks-mcp
           tar -C target/release -czf "release-assets/tasks-mcp_${TAG}_aarch64-apple-darwin.tar.gz" tasks-mcp
 
-          (cd release-assets && shasum -a 256 * > SHA256SUMS.txt)
+          (cd release-assets && shasum -a 256 Tasks_* tasks-mcp_* > SHA256SUMS.txt)
           ls -lh release-assets
 
       - name: Upload workflow artifacts
