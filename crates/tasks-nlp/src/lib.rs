@@ -1,0 +1,1104 @@
+use chrono::{Datelike, Duration, NaiveDate};
+use serde::{Deserialize, Serialize};
+use tasks_core::{Priority, RecurrenceRule, TimeBlock, recurrence::clamped_month_date};
+
+const MAX_RELATIVE_DAYS: i64 = 3650;
+const MAX_INTERVAL_WEEKS: u16 = 520;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenKind {
+    PlannedDate,
+    TimeBlock,
+    Deadline,
+    Recurrence,
+    Priority,
+    Project,
+    Section,
+    Tag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenSpan {
+    /// UTF-8 byte offsets in the original input
+    pub start: usize,
+    pub end: usize,
+    /// UTF-16 code unit offsets for exact slicing in JS/TS frontends
+    pub utf16_start: usize,
+    pub utf16_end: usize,
+    pub kind: TokenKind,
+    pub raw: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedInput {
+    pub raw: String,
+    pub clean_title: String,
+    pub planned_date: Option<NaiveDate>,
+    pub time_block: Option<TimeBlock>,
+    pub deadline: Option<NaiveDate>,
+    pub recurrence: Option<RecurrenceRule>,
+    pub priority: Option<Priority>,
+    pub project_path: Option<Vec<String>>,
+    pub section_name: Option<String>,
+    pub tags: Vec<String>,
+    pub spans: Vec<TokenSpan>,
+}
+
+#[derive(Debug, Clone)]
+struct Word<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+}
+
+pub fn parse(input: &str, today: NaiveDate, ignored_starts: &[usize]) -> ParsedInput {
+    parse_with_ignored_raws(input, today, ignored_starts, &[])
+}
+
+pub fn parse_with_ignored_raws(
+    input: &str,
+    today: NaiveDate,
+    ignored_starts: &[usize],
+    ignored_raws: &[String],
+) -> ParsedInput {
+    let words = tokenize(input);
+    let mut used = vec![false; words.len()];
+    let mut spans: Vec<TokenSpan> = Vec::new();
+
+    let mut planned_date: Option<NaiveDate> = None;
+    let mut time_block: Option<TimeBlock> = None;
+    let mut deadline: Option<NaiveDate> = None;
+    let mut recurrence: Option<RecurrenceRule> = None;
+    let mut priority: Option<Priority> = None;
+    let mut project_path: Option<Vec<String>> = None;
+    let mut section_name: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
+
+    let is_ignored = |byte_start: usize, byte_end: usize| {
+        if ignored_starts.contains(&byte_start) {
+            return true;
+        }
+        let slice = &input[byte_start..byte_end];
+        ignored_raws.iter().any(|r| r.eq_ignore_ascii_case(slice))
+    };
+
+    // Pass 1: Explicit Deadlines (`prazo ...`, `até ...`, `due ...`, `deadline ...`)
+    let mut i = 0;
+    while i < words.len() {
+        if !used[i] && deadline.is_none() {
+            let lower = normalize_word(words[i].text);
+            if matches!(lower.as_str(), "prazo" | "ate" | "due" | "deadline")
+                && let Some((date, consumed)) = parse_date_at(&words, &used, i + 1, today, true)
+            {
+                let end_idx = i + consumed;
+                if !is_ignored(words[i].start, words[end_idx].end) {
+                    for flag in &mut used[i..=end_idx] {
+                        *flag = true;
+                    }
+                    deadline = Some(date);
+                    push_span(
+                        &mut spans,
+                        input,
+                        words[i].start,
+                        words[end_idx].end,
+                        TokenKind::Deadline,
+                        format!("Prazo {}", format_short_date(date, today)),
+                    );
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Pass 2: Recurrence rules
+    i = 0;
+    while i < words.len() {
+        if !used[i]
+            && recurrence.is_none()
+            && let Some((rule, label, consumed)) = parse_recurrence_at(&words, &used, i, today)
+        {
+            let end_idx = i + consumed - 1;
+            if !is_ignored(words[i].start, words[end_idx].end) {
+                for flag in &mut used[i..=end_idx] {
+                    *flag = true;
+                }
+                recurrence = Some(rule);
+                push_span(
+                    &mut spans,
+                    input,
+                    words[i].start,
+                    words[end_idx].end,
+                    TokenKind::Recurrence,
+                    label,
+                );
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // Pass 3: Priority, Project (#...), Section (/...), Tags (@...)
+    for idx in 0..words.len() {
+        if used[idx] || is_ignored(words[idx].start, words[idx].end) {
+            continue;
+        }
+        let raw_trimmed = trim_trailing_punct(words[idx].text);
+        let lower = raw_trimmed.to_ascii_lowercase();
+
+        if priority.is_none() {
+            let parsed_prio = match lower.as_str() {
+                "p1" => Some(Priority::P1),
+                "p2" => Some(Priority::P2),
+                "p3" => Some(Priority::P3),
+                "p4" => Some(Priority::P4),
+                _ => None,
+            };
+            if let Some(p) = parsed_prio {
+                used[idx] = true;
+                priority = Some(p);
+                push_span(
+                    &mut spans,
+                    input,
+                    words[idx].start,
+                    words[idx].end,
+                    TokenKind::Priority,
+                    p.as_str().to_uppercase(),
+                );
+                continue;
+            }
+        }
+
+        if project_path.is_none() && raw_trimmed.starts_with('#') && raw_trimmed.len() > 1 {
+            let body = &raw_trimmed[1..];
+            let segments: Vec<String> = split_project_segments(body)
+                .into_iter()
+                .map(|s| trim_trailing_punct(&s).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(2)
+                .collect();
+            // Require at least one alphabetic character in the first segment so `#42` stays literal!
+            if !segments.is_empty() && segments[0].chars().any(char::is_alphabetic) {
+                used[idx] = true;
+                let label = format!("#{}", segments.join("/"));
+                project_path = Some(segments);
+                push_span(
+                    &mut spans,
+                    input,
+                    words[idx].start,
+                    words[idx].end,
+                    TokenKind::Project,
+                    label,
+                );
+                continue;
+            }
+        }
+
+        if section_name.is_none() && raw_trimmed.starts_with('/') && raw_trimmed.len() > 1 {
+            let body = &raw_trimmed[1..];
+            // Reject Unix paths like `/etc/hosts` that contain another slash.
+            if !body.contains('/') {
+                let name = trim_trailing_punct(strip_quotes(body)).trim().to_string();
+                if !name.is_empty() && name.chars().any(char::is_alphabetic) {
+                    used[idx] = true;
+                    let label = format!("/{name}");
+                    section_name = Some(name);
+                    push_span(
+                        &mut spans,
+                        input,
+                        words[idx].start,
+                        words[idx].end,
+                        TokenKind::Section,
+                        label,
+                    );
+                    continue;
+                }
+            }
+        }
+
+        if raw_trimmed.starts_with('@') && raw_trimmed.len() > 1 {
+            let name = trim_trailing_punct(strip_quotes(&raw_trimmed[1..]))
+                .trim()
+                .to_string();
+            if !name.is_empty() {
+                used[idx] = true;
+                let lower_name = name.to_lowercase();
+                if !tags.iter().any(|t| t.to_lowercase() == lower_name) {
+                    tags.push(name.clone());
+                }
+                push_span(
+                    &mut spans,
+                    input,
+                    words[idx].start,
+                    words[idx].end,
+                    TokenKind::Tag,
+                    format!("@{name}"),
+                );
+                continue;
+            }
+        }
+    }
+
+    // Pass 4: Planned dates
+    i = 0;
+    while i < words.len() {
+        if !used[i] && planned_date.is_none() {
+            let has_date_prep = i > 0
+                && !used[i - 1]
+                && matches!(
+                    normalize_word(words[i - 1].text).as_str(),
+                    "dia" | "em" | "na" | "no" | "para" | "on" | "for"
+                );
+            if let Some((date, consumed)) = parse_date_at(&words, &used, i, today, has_date_prep) {
+                let end_idx = i + consumed - 1;
+                if !is_ignored(words[i].start, words[end_idx].end) {
+                    for flag in &mut used[i..=end_idx] {
+                        *flag = true;
+                    }
+                    planned_date = Some(date);
+                    push_span(
+                        &mut spans,
+                        input,
+                        words[i].start,
+                        words[end_idx].end,
+                        TokenKind::PlannedDate,
+                        format_short_date(date, today),
+                    );
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Pass 5: Time blocks (`14h-16h`, `14:30`, `14h por 90m`, `às 2h`, `2pm 1h`)
+    i = 0;
+    while i < words.len() {
+        if !used[i] && time_block.is_none() {
+            let has_time_prep = i > 0
+                && !used[i - 1]
+                && matches!(
+                    normalize_word(words[i - 1].text).as_str(),
+                    "as" | "a" | "at"
+                );
+            if let Some((tb, consumed)) = parse_time_block_at(&words, &used, i, has_time_prep) {
+                let end_idx = i + consumed - 1;
+                if !is_ignored(words[i].start, words[end_idx].end) {
+                    for flag in &mut used[i..=end_idx] {
+                        *flag = true;
+                    }
+                    time_block = Some(tb);
+                    push_span(
+                        &mut spans,
+                        input,
+                        words[i].start,
+                        words[end_idx].end,
+                        TokenKind::TimeBlock,
+                        format_time_block(tb),
+                    );
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if time_block.is_some() && planned_date.is_none() {
+        planned_date = Some(today);
+    }
+
+    if let Some(ref rule) = recurrence
+        && planned_date.is_none()
+    {
+        planned_date = Some(first_date_for_recurrence(rule, today));
+    }
+
+    spans.sort_by_key(|s| s.start);
+
+    let clean_title = words
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !used[*idx])
+        .map(|(_, w)| w.text)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    ParsedInput {
+        raw: input.to_string(),
+        clean_title,
+        planned_date,
+        time_block,
+        deadline,
+        recurrence,
+        priority,
+        project_path,
+        section_name,
+        tags,
+        spans,
+    }
+}
+
+fn tokenize(input: &str) -> Vec<Word<'_>> {
+    let mut words = Vec::new();
+    let len = input.len();
+    let mut i = 0;
+
+    while i < len {
+        while i < len && input[i..].chars().next().is_some_and(char::is_whitespace) {
+            i += input[i..].chars().next().unwrap().len_utf8();
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while i < len {
+            let ch = input[i..].chars().next().unwrap();
+            if ch == '"' {
+                in_quotes = !in_quotes;
+                i += 1;
+                continue;
+            }
+            if !in_quotes && ch.is_whitespace() {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        words.push(Word {
+            start,
+            end: i,
+            text: &input[start..i],
+        });
+    }
+
+    words
+}
+
+fn trim_trailing_punct(raw: &str) -> &str {
+    raw.trim_end_matches([',', '.', ';', ':', '!', '?', ')'])
+}
+
+fn push_span(
+    spans: &mut Vec<TokenSpan>,
+    input: &str,
+    start: usize,
+    end: usize,
+    kind: TokenKind,
+    label: String,
+) {
+    let utf16_start = input[..start].encode_utf16().count();
+    let utf16_end = utf16_start + input[start..end].encode_utf16().count();
+    spans.push(TokenSpan {
+        start,
+        end,
+        utf16_start,
+        utf16_end,
+        kind,
+        raw: input[start..end].to_string(),
+        label,
+    });
+}
+
+fn strip_quotes(s: &str) -> &str {
+    s.trim_matches('"')
+}
+
+fn split_project_segments(body: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in body.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '/' if !in_quotes => {
+                segments.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() {
+        segments.push(current.trim().to_string());
+    }
+    segments
+}
+
+fn normalize_word(raw: &str) -> String {
+    trim_trailing_punct(raw)
+        .chars()
+        .map(|c| match c.to_lowercase().next().unwrap_or(c) {
+            'á' | 'à' | 'â' | 'ã' => 'a',
+            'é' | 'ê' => 'e',
+            'í' => 'i',
+            'ó' | 'ô' | 'õ' => 'o',
+            'ú' => 'u',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect()
+}
+
+/// Parses weekdays. Short 3-letter forms (`ter`, `dom`, `seg`, `qua`, `qui`, `sex`, `sab`)
+/// are only accepted when `allow_short` is true OR when followed by an abbreviation dot (`ter.`),
+/// avoiding false positives in PT-BR phrases like `"Ter reunião"` or `"Dom de ensinar"`.
+fn parse_weekday(word: &str, allow_short: bool) -> Option<u8> {
+    let has_dot = word.ends_with('.');
+    let norm = normalize_word(word);
+    match norm.as_str() {
+        "segunda" | "segunda-feira" | "monday" => Some(1),
+        "terca" | "terca-feira" | "tuesday" => Some(2),
+        "quarta" | "quarta-feira" | "wednesday" => Some(3),
+        "quinta" | "quinta-feira" | "thursday" => Some(4),
+        "sexta" | "sexta-feira" | "friday" => Some(5),
+        "sabado" | "saturday" => Some(6),
+        "domingo" | "sunday" => Some(7),
+        "seg" | "mon" if allow_short || has_dot => Some(1),
+        "ter" | "tue" | "tues" if allow_short || has_dot => Some(2),
+        "qua" | "wed" if allow_short || has_dot => Some(3),
+        "qui" | "thu" | "thur" | "thurs" if allow_short || has_dot => Some(4),
+        "sex" | "fri" if allow_short || has_dot => Some(5),
+        "sab" | "sat" if allow_short || has_dot => Some(6),
+        "dom" | "sun" if allow_short || has_dot => Some(7),
+        _ => None,
+    }
+}
+
+fn safe_add_days(base: NaiveDate, days: i64) -> Option<NaiveDate> {
+    if !(0..=MAX_RELATIVE_DAYS).contains(&days) {
+        return None;
+    }
+    base.checked_add_signed(Duration::days(days))
+}
+
+fn next_weekday(today: NaiveDate, target_iso: u8, force_next_week: bool) -> NaiveDate {
+    let current = today.weekday().number_from_monday() as i64;
+    let target = target_iso as i64;
+    let mut delta = (target - current).rem_euclid(7);
+    if delta == 0 {
+        delta = 7;
+    } else if force_next_week && delta < 7 {
+        delta += 7;
+    }
+    today + Duration::days(delta)
+}
+
+fn parse_date_at(
+    words: &[Word<'_>],
+    used: &[bool],
+    idx: usize,
+    today: NaiveDate,
+    has_date_context: bool,
+) -> Option<(NaiveDate, usize)> {
+    if idx >= words.len() || used[idx] {
+        return None;
+    }
+
+    let w0 = normalize_word(words[idx].text);
+
+    // "depois de amanhã"
+    if w0 == "depois"
+        && idx + 2 < words.len()
+        && !used[idx + 1]
+        && !used[idx + 2]
+        && normalize_word(words[idx + 1].text) == "de"
+        && normalize_word(words[idx + 2].text) == "amanha"
+    {
+        return Some((today + Duration::days(2), 3));
+    }
+
+    // "em N dias" / "in N days" (safe bounds, zero overflow!)
+    if matches!(w0.as_str(), "em" | "in")
+        && idx + 2 < words.len()
+        && !used[idx + 1]
+        && !used[idx + 2]
+        && let Ok(n) = trim_trailing_punct(words[idx + 1].text).parse::<i64>()
+        && n >= 0
+    {
+        let unit = normalize_word(words[idx + 2].text);
+        if matches!(unit.as_str(), "dia" | "dias" | "day" | "days") {
+            return safe_add_days(today, n).map(|d| (d, 3));
+        }
+        if matches!(unit.as_str(), "semana" | "semanas" | "week" | "weeks") {
+            let days = n.checked_mul(7)?;
+            return safe_add_days(today, days).map(|d| (d, 3));
+        }
+    }
+
+    // "próxima terça" / "proximo sabado" / "next friday"
+    if matches!(w0.as_str(), "proxima" | "proximo" | "next")
+        && idx + 1 < words.len()
+        && !used[idx + 1]
+    {
+        if let Some(wd) = parse_weekday(words[idx + 1].text, true) {
+            return Some((next_weekday(today, wd, true), 2));
+        }
+        let unit = normalize_word(words[idx + 1].text);
+        if matches!(unit.as_str(), "semana" | "week") {
+            return Some((today + Duration::days(7), 2));
+        }
+    }
+
+    match w0.as_str() {
+        "hoje" | "today" => return Some((today, 1)),
+        "amanha" | "tomorrow" => return Some((today + Duration::days(1), 1)),
+        _ => {}
+    }
+
+    if let Some(wd) = parse_weekday(words[idx].text, has_date_context) {
+        return Some((next_weekday(today, wd, false), 1));
+    }
+
+    let cleaned = trim_trailing_punct(words[idx].text);
+
+    // ISO YYYY-MM-DD
+    if let Ok(d) = NaiveDate::parse_from_str(cleaned, "%Y-%m-%d") {
+        return Some((d, 1));
+    }
+
+    // DD/MM/YYYY or DD/MM (skip common fractions like `1/2`, `3/4` unless preceded by date context)
+    if let Some(d) = parse_slash_date(cleaned, today, has_date_context) {
+        return Some((d, 1));
+    }
+
+    None
+}
+
+fn parse_slash_date(raw: &str, today: NaiveDate, has_date_context: bool) -> Option<NaiveDate> {
+    let parts: Vec<&str> = raw.split('/').collect();
+    if parts.len() == 2 {
+        if !has_date_context && matches!(raw, "1/2" | "1/3" | "1/4" | "2/3" | "3/4") {
+            return None;
+        }
+        let day: u32 = parts[0].parse().ok()?;
+        let month: u32 = parts[1].parse().ok()?;
+        let mut date = NaiveDate::from_ymd_opt(today.year(), month, day)?;
+        if date < today {
+            date = NaiveDate::from_ymd_opt(today.year() + 1, month, day)?;
+        }
+        return Some(date);
+    }
+    if parts.len() == 3 {
+        let day: u32 = parts[0].parse().ok()?;
+        let month: u32 = parts[1].parse().ok()?;
+        let mut year: i32 = parts[2].parse().ok()?;
+        if year < 100 {
+            year += 2000;
+        }
+        return NaiveDate::from_ymd_opt(year, month, day);
+    }
+    None
+}
+
+fn parse_recurrence_at(
+    words: &[Word<'_>],
+    used: &[bool],
+    idx: usize,
+    today: NaiveDate,
+) -> Option<(RecurrenceRule, String, usize)> {
+    let w0 = normalize_word(words[idx].text);
+
+    match w0.as_str() {
+        "diariamente" | "daily" => return Some((RecurrenceRule::Daily, "Todo dia".into(), 1)),
+        "semanalmente" | "weekly" => {
+            return Some((
+                RecurrenceRule::IntervalDays { days: 7 },
+                "Toda semana".into(),
+                1,
+            ));
+        }
+        "mensalmente" | "monthly" => {
+            let day = today.day() as u8;
+            return Some((
+                RecurrenceRule::MonthlyDay { day },
+                format!("Todo dia {day}"),
+                1,
+            ));
+        }
+        _ => {}
+    }
+
+    // "a cada N dias/semanas" (checked arithmetic!)
+    if w0 == "a"
+        && idx + 3 < words.len()
+        && !used[idx + 1]
+        && !used[idx + 2]
+        && !used[idx + 3]
+        && normalize_word(words[idx + 1].text) == "cada"
+        && let Ok(n) = trim_trailing_punct(words[idx + 2].text).parse::<u16>()
+        && n > 0
+    {
+        let unit = normalize_word(words[idx + 3].text);
+        if matches!(unit.as_str(), "dia" | "dias") && (n as i64) <= MAX_RELATIVE_DAYS {
+            return Some((
+                RecurrenceRule::IntervalDays { days: n },
+                format!("A cada {n} dias"),
+                4,
+            ));
+        }
+        if matches!(unit.as_str(), "semana" | "semanas") && n <= MAX_INTERVAL_WEEKS {
+            let days = n.checked_mul(7)?;
+            return Some((
+                RecurrenceRule::IntervalDays { days },
+                format!("A cada {n} sem."),
+                4,
+            ));
+        }
+    }
+
+    // "todos os dias"
+    if w0 == "todos"
+        && idx + 2 < words.len()
+        && !used[idx + 1]
+        && !used[idx + 2]
+        && normalize_word(words[idx + 1].text) == "os"
+        && normalize_word(words[idx + 2].text) == "dias"
+    {
+        return Some((RecurrenceRule::Daily, "Todo dia".into(), 3));
+    }
+
+    // "todo ...", "toda ...", "todas ...", "every ..."
+    if matches!(w0.as_str(), "todo" | "toda" | "todas" | "every")
+        && idx + 1 < words.len()
+        && !used[idx + 1]
+    {
+        let w1 = normalize_word(words[idx + 1].text);
+
+        if matches!(w1.as_str(), "dia" | "day") {
+            if idx + 2 < words.len()
+                && !used[idx + 2]
+                && let Ok(day) = trim_trailing_punct(words[idx + 2].text).parse::<u8>()
+                && (1..=31).contains(&day)
+            {
+                return Some((
+                    RecurrenceRule::MonthlyDay { day },
+                    format!("Todo dia {day}"),
+                    3,
+                ));
+            }
+            return Some((RecurrenceRule::Daily, "Todo dia".into(), 2));
+        }
+
+        // "every N days/weeks" (checked arithmetic!)
+        if w0 == "every"
+            && idx + 2 < words.len()
+            && !used[idx + 2]
+            && let Ok(n) = trim_trailing_punct(words[idx + 1].text).parse::<u16>()
+            && n > 0
+        {
+            let unit = normalize_word(words[idx + 2].text);
+            if matches!(unit.as_str(), "day" | "days") && (n as i64) <= MAX_RELATIVE_DAYS {
+                return Some((
+                    RecurrenceRule::IntervalDays { days: n },
+                    format!("A cada {n} dias"),
+                    3,
+                ));
+            }
+            if matches!(unit.as_str(), "week" | "weeks") && n <= MAX_INTERVAL_WEEKS {
+                let days = n.checked_mul(7)?;
+                return Some((
+                    RecurrenceRule::IntervalDays { days },
+                    format!("A cada {n} sem."),
+                    3,
+                ));
+            }
+        }
+
+        if matches!(w1.as_str(), "semana" | "week") {
+            return Some((
+                RecurrenceRule::IntervalDays { days: 7 },
+                "Toda semana".into(),
+                2,
+            ));
+        }
+
+        if matches!(w1.as_str(), "mes" | "month") {
+            let day = today.day() as u8;
+            return Some((
+                RecurrenceRule::MonthlyDay { day },
+                format!("Todo dia {day}"),
+                2,
+            ));
+        }
+
+        // "toda seg", "toda seg e qua", "every mon and wed"
+        if let Some(first_wd) = parse_weekday(words[idx + 1].text, true) {
+            let mut weekdays = vec![first_wd];
+            let mut cursor = idx + 2;
+            while cursor < words.len() && !used[cursor] {
+                let tok = normalize_word(words[cursor].text);
+                if matches!(tok.as_str(), "e" | "and") {
+                    if cursor + 1 < words.len()
+                        && !used[cursor + 1]
+                        && let Some(next_wd) = parse_weekday(words[cursor + 1].text, true)
+                    {
+                        weekdays.push(next_wd);
+                        cursor += 2;
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(next_wd) = parse_weekday(words[cursor].text, true) {
+                    weekdays.push(next_wd);
+                    cursor += 1;
+                    continue;
+                }
+                break;
+            }
+            weekdays.sort_unstable();
+            weekdays.dedup();
+            let names: Vec<&str> = weekdays.iter().map(|d| weekday_short_pt(*d)).collect();
+            return Some((
+                RecurrenceRule::Weekly { weekdays },
+                format!("Toda {}", names.join(", ")),
+                cursor - idx,
+            ));
+        }
+    }
+
+    None
+}
+
+fn parse_time_block_at(
+    words: &[Word<'_>],
+    used: &[bool],
+    idx: usize,
+    has_time_prep: bool,
+) -> Option<(TimeBlock, usize)> {
+    let raw = trim_trailing_punct(words[idx].text);
+
+    // Range like `14h-16h`, `14:30-16:00`, `2pm-4pm`
+    if let Some((left, right)) = raw.split_once('-')
+        && let (Some(start), Some(end)) =
+            (parse_clock_minutes(left, true), parse_clock_minutes(right, true))
+        && end > start
+    {
+        return Some((
+            TimeBlock {
+                start_minute: start,
+                duration_minutes: end - start,
+            },
+            1,
+        ));
+    }
+
+    // Single time (`14h`, `14h30`, `14:30`, `2pm`, `às 2h`) + optional trailing duration
+    let start = parse_clock_minutes(raw, has_time_prep)?;
+    let mut consumed = 1;
+    let mut duration = 30u16;
+
+    if idx + 1 < words.len() && !used[idx + 1] {
+        let next_norm = normalize_word(words[idx + 1].text);
+        if matches!(next_norm.as_str(), "por" | "for")
+            && idx + 2 < words.len()
+            && !used[idx + 2]
+            && let Some(dur) = parse_duration_minutes(trim_trailing_punct(words[idx + 2].text))
+        {
+            duration = dur;
+            consumed = 3;
+        } else if let Some(dur) = parse_duration_minutes(trim_trailing_punct(words[idx + 1].text)) {
+            duration = dur;
+            consumed = 2;
+        }
+    }
+
+    Some((
+        TimeBlock {
+            start_minute: start,
+            duration_minutes: duration,
+        },
+        consumed,
+    ))
+}
+
+fn parse_clock_minutes(raw: &str, allow_low_bare_hour: bool) -> Option<u16> {
+    let s = trim_trailing_punct(raw).trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+
+    if let Some(base) = s.strip_suffix("am").or_else(|| s.strip_suffix("pm")) {
+        let is_pm = s.ends_with("pm");
+        let (h, m) = if let Some((hs, ms)) = base.split_once(':') {
+            (hs.parse::<u16>().ok()?, ms.parse::<u16>().ok()?)
+        } else {
+            (base.parse::<u16>().ok()?, 0)
+        };
+        if !(1..=12).contains(&h) || m >= 60 {
+            return None;
+        }
+        let h24 = match (h, is_pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (x, true) => x + 12,
+            (x, false) => x,
+        };
+        return Some(h24 * 60 + m);
+    }
+
+    if let Some((hs, ms)) = s.split_once(':') {
+        let h: u16 = hs.parse().ok()?;
+        let m: u16 = ms.parse().ok()?;
+        if h < 24 && m < 60 && ms.len() == 2 {
+            return Some(h * 60 + m);
+        }
+        return None;
+    }
+
+    if let Some((hs, ms)) = s.split_once('h') {
+        if hs.is_empty() || !hs.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let h: u16 = hs.parse().ok()?;
+        let m: u16 = if ms.is_empty() {
+            // Standalone `1h`..`6h` without `às`/`at` or range is usually a duration ("Estudar 2h"), not 02:00 AM.
+            if !allow_low_bare_hour && (1..=6).contains(&h) {
+                return None;
+            }
+            0
+        } else if ms.len() == 2 && ms.chars().all(|c| c.is_ascii_digit()) {
+            ms.parse().ok()?
+        } else {
+            return None;
+        };
+        if h < 24 && m < 60 {
+            return Some(h * 60 + m);
+        }
+    }
+
+    None
+}
+
+fn parse_duration_minutes(raw: &str) -> Option<u16> {
+    let s = trim_trailing_punct(raw).trim().to_ascii_lowercase();
+    if let Some(v) = s.strip_suffix("min") {
+        let m: u16 = v.parse().ok()?;
+        return (m > 0 && m <= 1440).then_some(m);
+    }
+    if let Some(v) = s.strip_suffix('m') {
+        let m: u16 = v.parse().ok()?;
+        return (m > 0 && m <= 1440).then_some(m);
+    }
+    if let Some(v) = s.strip_suffix("hrs").or_else(|| s.strip_suffix("hr")) {
+        let h: u16 = v.parse().ok()?;
+        return (h > 0 && h <= 12).then_some(h * 60);
+    }
+    if let Some((hs, ms)) = s.split_once('h') {
+        let h: u16 = hs.parse().ok()?;
+        if h == 0 || h > 12 {
+            return None;
+        }
+        let m: u16 = if ms.is_empty() {
+            0
+        } else {
+            ms.trim_end_matches('m').parse().ok()?
+        };
+        if m < 60 {
+            return Some(h * 60 + m);
+        }
+    }
+    None
+}
+
+fn first_date_for_recurrence(rule: &RecurrenceRule, today: NaiveDate) -> NaiveDate {
+    match rule {
+        RecurrenceRule::Daily
+        | RecurrenceRule::IntervalDays { .. }
+        | RecurrenceRule::AfterCompletionDays { .. } => today,
+        RecurrenceRule::Weekly { weekdays } => {
+            let today_iso = today.weekday().number_from_monday() as u8;
+            if weekdays.contains(&today_iso) {
+                return today;
+            }
+            for offset in 1..=7 {
+                let c = today + Duration::days(offset);
+                if weekdays.contains(&(c.weekday().number_from_monday() as u8)) {
+                    return c;
+                }
+            }
+            today
+        }
+        RecurrenceRule::MonthlyDay { day } => {
+            let target = (*day).clamp(1, 31) as u32;
+            let this_month = clamped_month_date(today.year(), today.month(), target);
+            if this_month >= today {
+                this_month
+            } else {
+                let (y, m) = if today.month() == 12 {
+                    (today.year() + 1, 1)
+                } else {
+                    (today.year(), today.month() + 1)
+                };
+                clamped_month_date(y, m, target)
+            }
+        }
+    }
+}
+
+fn weekday_short_pt(iso: u8) -> &'static str {
+    match iso {
+        1 => "seg",
+        2 => "ter",
+        3 => "qua",
+        4 => "qui",
+        5 => "sex",
+        6 => "sáb",
+        _ => "dom",
+    }
+}
+
+fn format_short_date(date: NaiveDate, today: NaiveDate) -> String {
+    let delta = (date - today).num_days();
+    match delta {
+        0 => "Hoje".into(),
+        1 => "Amanhã".into(),
+        -1 => "Ontem".into(),
+        _ => date.format("%d/%m").to_string(),
+    }
+}
+
+fn format_time_block(tb: TimeBlock) -> String {
+    let sh = tb.start_minute / 60;
+    let sm = tb.start_minute % 60;
+    let end = (tb.start_minute + tb.duration_minutes) % (24 * 60);
+    let eh = end / 60;
+    let em = end % 60;
+    format!("{sh:02}:{sm:02}–{eh:02}:{em:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rich_portuguese_sentence() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let parsed = parse(
+            "Revisar seção 3 amanhã 14h-16h prazo sexta p1 #Mestrado/Dissertação @escrita",
+            today,
+            &[],
+        );
+
+        assert_eq!(parsed.clean_title, "Revisar seção 3");
+        assert_eq!(
+            parsed.planned_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap())
+        );
+        assert_eq!(
+            parsed.time_block,
+            Some(TimeBlock {
+                start_minute: 14 * 60,
+                duration_minutes: 120
+            })
+        );
+        assert_eq!(
+            parsed.deadline,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 4).unwrap())
+        );
+        assert_eq!(parsed.priority, Some(Priority::P1));
+        assert_eq!(
+            parsed.project_path,
+            Some(vec!["Mestrado".to_string(), "Dissertação".to_string()])
+        );
+        assert_eq!(parsed.tags, vec!["escrita".to_string()]);
+    }
+
+    #[test]
+    fn no_panics_on_extreme_numbers() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let p1 = parse("Tarefa em 99999999 dias", today, &[]);
+        assert_eq!(p1.planned_date, None);
+        let p2 = parse("Tarefa a cada 10000 semanas", today, &[]);
+        assert_eq!(p2.recurrence, None);
+        let p3 = parse("Task every 65000 weeks", today, &[]);
+        assert_eq!(p3.recurrence, None);
+    }
+
+    #[test]
+    fn avoids_ptbr_false_positives_and_strips_trailing_punctuation() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+
+        let p1 = parse("Ter reunião com orientador", today, &[]);
+        assert_eq!(p1.planned_date, None);
+        assert_eq!(p1.clean_title, "Ter reunião com orientador");
+
+        let p2 = parse("Dom de ensinar", today, &[]);
+        assert_eq!(p2.planned_date, None);
+
+        let p3 = parse("Revisar issue #42", today, &[]);
+        assert_eq!(p3.project_path, None);
+        assert_eq!(p3.clean_title, "Revisar issue #42");
+
+        let p4 = parse("Ler 1/2 do capítulo", today, &[]);
+        assert_eq!(p4.planned_date, None);
+
+        let p5 = parse("Estudar 2h hoje", today, &[]);
+        assert_eq!(p5.time_block, None);
+        assert_eq!(p5.planned_date, Some(today));
+
+        let p6 = parse("Comprar pão 14h, #Mercado, @casa,", today, &[]);
+        assert_eq!(p6.project_path, Some(vec!["Mercado".to_string()]));
+        assert_eq!(p6.tags, vec!["casa".to_string()]);
+        assert_eq!(
+            p6.time_block,
+            Some(TimeBlock {
+                start_minute: 14 * 60,
+                duration_minutes: 30
+            })
+        );
+    }
+
+    #[test]
+    fn monthly_day_31_uses_actual_31st_not_28th() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let parsed = parse("Fechar mês todo dia 31", today, &[]);
+        assert_eq!(
+            parsed.planned_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap())
+        );
+    }
+
+    #[test]
+    fn parses_english_and_duration() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let parsed = parse(
+            "Review paper tomorrow 2:30pm for 90m due 15/12 p2 @reading",
+            today,
+            &[],
+        );
+
+        assert_eq!(parsed.clean_title, "Review paper");
+        assert_eq!(
+            parsed.planned_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap())
+        );
+        assert_eq!(
+            parsed.time_block,
+            Some(TimeBlock {
+                start_minute: 14 * 60 + 30,
+                duration_minutes: 90
+            })
+        );
+        assert_eq!(
+            parsed.deadline,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 15).unwrap())
+        );
+        assert_eq!(parsed.priority, Some(Priority::P2));
+        assert_eq!(parsed.tags, vec!["reading".to_string()]);
+    }
+
+    #[test]
+    fn respects_ignored_raw_tokens_for_literal_escape() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let input = "Comprar livro sobre amanhã p2";
+        let escaped = parse_with_ignored_raws(input, today, &[], &["amanhã".to_string()]);
+        assert_eq!(escaped.clean_title, "Comprar livro sobre amanhã");
+        assert_eq!(escaped.planned_date, None);
+        assert_eq!(escaped.priority, Some(Priority::P2));
+    }
+}

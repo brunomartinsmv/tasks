@@ -1,0 +1,18 @@
+[package]
+name = "tasks-preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tasks-preview"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tasks-core.workspace = true
+tasks-nlp.workspace = true
+tiny_http = "0.12"
+uuid.workspace = true

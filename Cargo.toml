@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tasks-core",
+    "crates/tasks-nlp",
+    "crates/tasks-mcp",
+    "crates/tasks-preview",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+rusqlite = { version = "0.35", features = ["bundled", "chrono"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+tasks-core = { path = "crates/tasks-core" }
+tasks-nlp = { path = "crates/tasks-nlp" }
