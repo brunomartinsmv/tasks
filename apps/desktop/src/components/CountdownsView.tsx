@@ -9,6 +9,7 @@ interface CountdownsViewProps {
   tasksWithDeadlines: Task[];
   onChanged: () => void;
   onError?: (msg: string) => void;
+  onUndoable: (message: string, undo: () => Promise<unknown>) => void;
 }
 
 function formatDayHeadline(view: CountdownView): { big: string; sub: string; urgent: boolean } {
@@ -38,14 +39,17 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
   tasksWithDeadlines,
   onChanged,
   onError,
+  onUndoable,
 }) => {
-  const [creating, setCreating] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [targetDate, setTargetDate] = useState(localTodayIso());
   const [direction, setDirection] = useState<CountdownDirection>("down");
   const [repeatYearly, setRepeatYearly] = useState(false);
   const [pinned, setPinned] = useState(true);
   const [linkValue, setLinkValue] = useState("");
+  const [savedLink, setSavedLink] = useState("");
   const [linkFilter, setLinkFilter] = useState("");
 
   const projectsWithDeadlines = structure.projects.filter((p) => p.deadline !== null);
@@ -69,22 +73,47 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
     }
   };
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const openForm = (view: CountdownView | null) => {
+    const cd = view?.countdown;
+    const link = cd?.project_id ? `p:${cd.project_id}` : cd?.task_id ? `t:${cd.task_id}` : "";
+    setEditingId(cd?.id ?? null);
+    setTitle(cd?.title ?? "");
+    setTargetDate(cd?.target_date ?? localTodayIso());
+    setDirection(cd?.direction ?? "down");
+    setRepeatYearly(cd?.repeat_yearly ?? false);
+    setPinned(cd?.pinned ?? true);
+    setLinkValue(link);
+    setSavedLink(link);
+    setLinkFilter("");
+    setFormOpen(true);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() && !linkValue) return;
     try {
-      await api.createCountdown({
-        title: title.trim(),
-        target_date: targetDate || null,
-        direction,
-        repeat_yearly: repeatYearly,
-        pinned,
+      const input = { direction, repeat_yearly: repeatYearly, pinned };
+      const link = {
         project_id: linkValue.startsWith("p:") ? linkValue.slice(2) : null,
         task_id: linkValue.startsWith("t:") ? linkValue.slice(2) : null,
-      });
-      setTitle("");
-      setLinkValue("");
-      setCreating(false);
+      };
+      if (editingId) {
+        await api.updateCountdown(editingId, {
+          ...input,
+          // Unchanged links are omitted: the core rejects links to items now in the Trash.
+          ...(linkValue !== savedLink ? link : {}),
+          title: title.trim() || undefined,
+          target_date: targetDate || undefined,
+        });
+      } else {
+        await api.createCountdown({
+          ...input,
+          ...link,
+          title: title.trim(),
+          target_date: targetDate || null,
+        });
+      }
+      setFormOpen(false);
       onChanged();
     } catch (err) {
       onError?.(String(err));
@@ -102,7 +131,7 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
         </div>
         <button
           type="button"
-          onClick={() => setCreating((v) => !v)}
+          onClick={() => (formOpen ? setFormOpen(false) : openForm(null))}
           className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-md cursor-pointer"
           style={{ backgroundColor: "var(--accent-bg)", color: "#ffffff" }}
         >
@@ -111,8 +140,8 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
         </button>
       </header>
 
-      {creating && (
-        <form onSubmit={handleCreate} className="task-sheet rounded-lg p-4 mb-6 space-y-3">
+      {formOpen && (
+        <form key={editingId ?? "new"} onSubmit={handleSubmit} className="task-sheet rounded-lg p-4 mb-6 space-y-3">
           <input
             type="text"
             autoFocus
@@ -218,7 +247,7 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
           <div className="flex justify-end gap-2 pt-2 border-t border-[var(--hairline)] text-xs">
             <button
               type="button"
-              onClick={() => setCreating(false)}
+              onClick={() => setFormOpen(false)}
               className="px-2.5 py-1 rounded cursor-pointer"
               style={{ color: "var(--ink-muted)" }}
             >
@@ -229,7 +258,7 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
               className="px-3 py-1 rounded font-medium cursor-pointer"
               style={{ backgroundColor: "var(--accent-bg)", color: "#ffffff" }}
             >
-              Criar countdown
+              {editingId ? "Salvar countdown" : "Criar countdown"}
             </button>
           </div>
         </form>
@@ -303,9 +332,21 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={() => openForm(view)}
+                      className="px-2 py-0.5 rounded cursor-pointer hover:bg-[var(--paper-hover)]"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      Editar
+                    </button>
+                    <button
+                      type="button"
                       onClick={async () => {
                         try {
                           await api.softDeleteCountdown(countdown.id);
+                          onUndoable(`"${countdown.title}" movido para a Lixeira`, () =>
+                            api.restoreCountdown(countdown.id),
+                          );
+                          if (editingId === countdown.id) setFormOpen(false);
                           onChanged();
                         } catch (err) {
                           onError?.(String(err));
@@ -314,6 +355,7 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded cursor-pointer hover:bg-[var(--p1-soft)]"
                       style={{ color: "var(--ink-muted)" }}
                       title="Mover para a Lixeira"
+                      aria-label={`Mover ${countdown.title} para a Lixeira`}
                     >
                       <TrashIcon className="w-3.5 h-3.5" />
                     </button>

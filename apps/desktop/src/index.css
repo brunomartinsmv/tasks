@@ -18,6 +18,8 @@
   --accent: #1e4e79;
   --accent-bg: #1e4e79;
   --accent-soft: #e6eef5;
+  /* Solid destructive button (6.8:1 with white text in both themes) */
+  --danger-bg: #a63232;
   --p1: #a63232;
   --p1-soft: #f8e8e8;
   --p2: #1e4e79;

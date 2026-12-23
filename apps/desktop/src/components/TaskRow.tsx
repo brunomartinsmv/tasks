@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { api, formatShortDate, formatTimeBlock, localTodayIso } from "../api";
+import { describeRecurrence, recurrenceOptions } from "../recurrence";
 import type { Priority, ScheduleState, StructureSummary, Task, UpdateTaskInput } from "../types";
 import {
   CheckIcon,
@@ -19,6 +20,8 @@ interface TaskRowProps {
   onChanged: () => void;
   onStartFocus?: (taskId: string) => void;
   onError?: (msg: string) => void;
+  onUndoable: (message: string, undo: () => Promise<unknown>) => void;
+  onSelectTag: (name: string) => void;
   showProjectCrumb?: boolean;
 }
 
@@ -36,6 +39,10 @@ const priorityLabel: Record<Priority, string> = {
   p4: "P4 Depois",
 };
 
+/** Presets plus the current duration, which natural language can set to any value (e.g. 75m). */
+const durationOptions = (current: number) =>
+  [...new Set([15, 30, 45, 60, 90, 120, 180, current])].sort((a, b) => a - b);
+
 export const TaskRow: React.FC<TaskRowProps> = ({
   task,
   structure,
@@ -44,6 +51,8 @@ export const TaskRow: React.FC<TaskRowProps> = ({
   onChanged,
   onStartFocus,
   onError,
+  onUndoable,
+  onSelectTag,
   showProjectCrumb = true,
 }) => {
   const todayIso = localTodayIso();
@@ -104,6 +113,7 @@ export const TaskRow: React.FC<TaskRowProps> = ({
         await api.reopenTask(task.id);
       } else {
         await api.completeTask(task.id);
+        onUndoable(`"${task.title}" concluída`, () => api.reopenTask(task.id));
       }
       onChanged();
     } catch (err) {
@@ -209,7 +219,7 @@ export const TaskRow: React.FC<TaskRowProps> = ({
 
           <div className="flex items-center gap-2.5 shrink-0 text-xs tabular mt-0.5">
             {task.recurrence && (
-              <span style={{ color: "var(--ink-muted)" }} title="Recorrente">
+              <span style={{ color: "var(--ink-muted)" }} title={describeRecurrence(task.recurrence)}>
                 <RepeatIcon />
               </span>
             )}
@@ -246,6 +256,8 @@ export const TaskRow: React.FC<TaskRowProps> = ({
       </div>
     );
   }
+
+  const repeatOptions = recurrenceOptions(task.planned_date ?? todayIso, task.recurrence);
 
   const startTimeVal = task.time_block
     ? `${String(Math.floor(task.time_block.start_minute / 60)).padStart(2, "0")}:${String(
@@ -300,6 +312,9 @@ export const TaskRow: React.FC<TaskRowProps> = ({
             aria-label="Título da tarefa"
             onChange={(e) => setTitle(e.target.value)}
             onBlur={() => void flushPendingEdits()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+            }}
             className="w-full text-[15px] font-medium bg-transparent outline-none"
             style={{ color: "var(--ink)" }}
           />
@@ -398,7 +413,13 @@ export const TaskRow: React.FC<TaskRowProps> = ({
             className="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded"
             style={{ backgroundColor: "var(--p4-soft)", color: "var(--ink-secondary)" }}
           >
-            @{tag.name}
+            <button
+              type="button"
+              onClick={() => onSelectTag(tag.name)}
+              className="cursor-pointer hover:underline"
+            >
+              @{tag.name}
+            </button>
             <button
               type="button"
               aria-label={`Remover tag ${tag.name}`}
@@ -483,7 +504,7 @@ export const TaskRow: React.FC<TaskRowProps> = ({
                   onChange={(e) => void handleTimeChange(startTimeVal, Number(e.target.value))}
                   className="rounded px-1 py-0.5 bg-transparent border border-[var(--hairline)] tabular"
                 >
-                  {[15, 30, 45, 60, 90, 120, 180].map((m) => (
+                  {durationOptions(task.time_block.duration_minutes).map((m) => (
                     <option key={m} value={m}>
                       {m}m
                     </option>
@@ -493,6 +514,27 @@ export const TaskRow: React.FC<TaskRowProps> = ({
             </label>
           </>
         )}
+
+        <label className="inline-flex items-center gap-1.5">
+          <RepeatIcon className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
+          <span style={{ color: "var(--ink-muted)" }}>Repetir</span>
+          <select
+            value={task.recurrence ? describeRecurrence(task.recurrence) : ""}
+            onChange={(e) =>
+              void patch({
+                recurrence: repeatOptions.find((r) => describeRecurrence(r) === e.target.value) ?? null,
+              })
+            }
+            className="rounded px-1.5 py-0.5 bg-transparent border border-[var(--hairline)]"
+          >
+            <option value="">Nunca</option>
+            {repeatOptions.map((rule) => (
+              <option key={describeRecurrence(rule)} value={describeRecurrence(rule)}>
+                {describeRecurrence(rule)}
+              </option>
+            ))}
+          </select>
+        </label>
 
         <label className="inline-flex items-center gap-1.5">
           <FlagIcon className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
@@ -598,6 +640,7 @@ export const TaskRow: React.FC<TaskRowProps> = ({
             onClick={async () => {
               try {
                 await api.softDeleteTask(task.id);
+                onUndoable(`"${task.title}" movida para a Lixeira`, () => api.restoreTask(task.id));
                 onToggleExpand();
                 onChanged();
               } catch (err) {
