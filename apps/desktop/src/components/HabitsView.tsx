@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { api, localTodayIso } from "../api";
 import type {
+  Habit,
   HabitFrequency,
   HabitGoal,
   HabitWithStats,
@@ -14,6 +15,7 @@ interface HabitsViewProps {
   onChanged: () => void;
   onStartFocusForHabit: (habitId: string) => void;
   onError?: (msg: string) => void;
+  onUndoable: (message: string, undo: () => Promise<unknown>) => void;
 }
 
 const WEEKDAYS = [
@@ -41,8 +43,10 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
   onChanged,
   onStartFocusForHabit,
   onError,
+  onUndoable,
 }) => {
-  const [creating, setCreating] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [areaId, setAreaId] = useState("");
   const [freqKind, setFreqKind] = useState<"daily" | "weekdays" | "times_per_week">("daily");
@@ -55,8 +59,37 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
   const [customInputs, setCustomInputs] = useState<Record<string, string>>({});
 
   const todayIso = localTodayIso();
+  const activeHabits = habits.filter((h) => !h.habit.archived);
+  const archivedHabits = habits.filter((h) => h.habit.archived);
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const openForm = (habit: Habit | null) => {
+    const freq = habit?.frequency ?? { kind: "daily" };
+    const goal = habit?.goal ?? { kind: "binary" };
+    setEditingId(habit?.id ?? null);
+    setName(habit?.name ?? "");
+    setAreaId(habit?.area_id ?? "");
+    setFreqKind(freq.kind);
+    setWeekdays(freq.kind === "weekdays" ? freq.weekdays : [1, 2, 3, 4, 5]);
+    setTimesPerWeek(freq.kind === "times_per_week" ? freq.target : 4);
+    setGoalKind(goal.kind);
+    setTargetValue(goal.kind === "quantitative" ? String(goal.target) : "30");
+    setUnit(goal.kind === "quantitative" ? goal.unit : "min");
+    setFormOpen(true);
+  };
+
+  const setArchived = async (habit: Habit, archived: boolean) => {
+    try {
+      await api.updateHabit(habit.id, { archived });
+      if (archived) {
+        onUndoable(`"${habit.name}" arquivado`, () => api.updateHabit(habit.id, { archived: false }));
+      }
+      onChanged();
+    } catch (err) {
+      onError?.(String(err));
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
     const frequency: HabitFrequency =
@@ -76,14 +109,9 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
           };
 
     try {
-      await api.createHabit({
-        name: name.trim(),
-        area_id: areaId || null,
-        frequency,
-        goal,
-      });
-      setName("");
-      setCreating(false);
+      const input = { name: name.trim(), area_id: areaId || null, frequency, goal };
+      await (editingId ? api.updateHabit(editingId, input) : api.createHabit(input));
+      setFormOpen(false);
       onChanged();
     } catch (err) {
       onError?.(String(err));
@@ -156,7 +184,7 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
         </div>
         <button
           type="button"
-          onClick={() => setCreating((v) => !v)}
+          onClick={() => (formOpen ? setFormOpen(false) : openForm(null))}
           className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-md cursor-pointer"
           style={{ backgroundColor: "var(--accent-bg)", color: "#ffffff" }}
         >
@@ -165,8 +193,8 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
         </button>
       </header>
 
-      {creating && (
-        <form onSubmit={handleCreate} className="task-sheet rounded-lg p-4 mb-6 space-y-3">
+      {formOpen && (
+        <form key={editingId ?? "new"} onSubmit={handleSubmit} className="task-sheet rounded-lg p-4 mb-6 space-y-3">
           <input
             type="text"
             autoFocus
@@ -294,7 +322,7 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
           <div className="flex justify-end gap-2 pt-2 border-t border-[var(--hairline)] text-xs">
             <button
               type="button"
-              onClick={() => setCreating(false)}
+              onClick={() => setFormOpen(false)}
               className="px-2.5 py-1 rounded cursor-pointer"
               style={{ color: "var(--ink-muted)" }}
             >
@@ -311,10 +339,10 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
         </form>
       )}
 
-      {habits.length === 0 ? (
+      {activeHabits.length === 0 ? (
         <div className="py-16 text-center">
           <p className="text-sm" style={{ color: "var(--ink-secondary)" }}>
-            Nenhum hábito cadastrado ainda.
+            Nenhum hábito ativo.
           </p>
           <p className="text-xs mt-1" style={{ color: "var(--ink-muted)" }}>
             Crie hábitos binários (ex: Meditar) ou quantitativos (ex: Ler 30 min, Beber 2 L).
@@ -322,7 +350,7 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
         </div>
       ) : (
         <div className="space-y-3">
-          {habits.map((item) => {
+          {activeHabits.map((item) => {
             const { habit } = item;
             const status = item.today_checkin?.status ?? null;
             const value = item.today_checkin?.value ?? 0;
@@ -557,23 +585,45 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
                           )}
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            try {
-                              await api.softDeleteHabit(habit.id);
-                              setExpandedId(null);
-                              onChanged();
-                            } catch (err) {
-                              onError?.(String(err));
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded cursor-pointer hover:bg-[var(--p1-soft)]"
-                          style={{ color: "var(--p1)" }}
-                        >
-                          <TrashIcon className="w-3.5 h-3.5" />
-                          Lixeira
-                        </button>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openForm(habit)}
+                            className="px-2 py-1 rounded cursor-pointer hover:bg-[var(--paper-hover)]"
+                            style={{ color: "var(--ink-secondary)" }}
+                          >
+                            Editar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void setArchived(habit, true)}
+                            className="px-2 py-1 rounded cursor-pointer hover:bg-[var(--paper-hover)]"
+                            style={{ color: "var(--ink-secondary)" }}
+                          >
+                            Arquivar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await api.softDeleteHabit(habit.id);
+                                onUndoable(`"${habit.name}" movido para a Lixeira`, () =>
+                                  api.restoreHabit(habit.id),
+                                );
+                                if (editingId === habit.id) setFormOpen(false);
+                                setExpandedId(null);
+                                onChanged();
+                              } catch (err) {
+                                onError?.(String(err));
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded cursor-pointer hover:bg-[var(--p1-soft)]"
+                            style={{ color: "var(--p1)" }}
+                          >
+                            <TrashIcon className="w-3.5 h-3.5" />
+                            Lixeira
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -582,6 +632,34 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
             );
           })}
         </div>
+      )}
+
+      {archivedHabits.length > 0 && (
+        <details className="mt-6 text-xs">
+          <summary className="cursor-pointer" style={{ color: "var(--ink-muted)" }}>
+            Arquivados ({archivedHabits.length})
+          </summary>
+          <div className="mt-2 space-y-1">
+            {archivedHabits.map(({ habit }) => (
+              <div
+                key={habit.id}
+                className="flex items-center justify-between gap-3 px-3 py-2 rounded-md border"
+                style={{ backgroundColor: "var(--paper-sheet)", borderColor: "var(--hairline)" }}
+              >
+                <span className="text-sm min-w-0 truncate">{habit.name}</span>
+                <button
+                  type="button"
+                  aria-label={`Reativar ${habit.name}`}
+                  onClick={() => void setArchived(habit, false)}
+                  className="px-2 py-0.5 rounded cursor-pointer hover:bg-[var(--paper-hover)]"
+                  style={{ color: "var(--accent)" }}
+                >
+                  Reativar
+                </button>
+              </div>
+            ))}
+          </div>
+        </details>
       )}
     </div>
   );

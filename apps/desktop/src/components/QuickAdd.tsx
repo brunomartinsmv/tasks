@@ -203,7 +203,7 @@ export const QuickAdd: React.FC<QuickAddProps> = ({
             ref={backdropRef}
             aria-hidden
             className="pointer-events-none whitespace-pre overflow-hidden text-transparent select-none"
-            style={{ lineHeight: "1.5" }}
+            style={{ lineHeight: "1.5", minHeight: "1.5em" }}
           >
             {renderHighlightedBackdrop()}
           </div>
@@ -225,6 +225,8 @@ export const QuickAdd: React.FC<QuickAddProps> = ({
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 if (text) {
+                  // First Escape only clears the text; keep the global handler from closing the palette.
+                  e.stopPropagation();
                   setText("");
                   setIgnoredRaws([]);
                   setAllowCreateProject(false);

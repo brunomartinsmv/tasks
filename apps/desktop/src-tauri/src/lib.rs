@@ -391,6 +391,22 @@ async fn complete_project(
 }
 
 #[tauri::command]
+async fn reopen_project(state: State<'_, AppState>, id: String) -> Result<Project, String> {
+    with_store(state, move |store| {
+        store.reopen_project(&id).map_err(map_err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_completed_projects(state: State<'_, AppState>) -> Result<Vec<Project>, String> {
+    with_store(state, |store| {
+        store.list_completed_projects().map_err(map_err)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn soft_delete_project(state: State<'_, AppState>, id: String) -> Result<(), String> {
     with_store(state, move |store| {
         store.soft_delete_project(&id).map_err(map_err)
@@ -419,6 +435,18 @@ async fn create_section(
 ) -> Result<Section, String> {
     with_store(state, move |store| {
         store.create_section(&project_id, &name).map_err(map_err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn rename_section(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<Section, String> {
+    with_store(state, move |store| {
+        store.rename_section(&id, &name).map_err(map_err)
     })
     .await
 }
@@ -751,10 +779,13 @@ pub fn run() {
             create_project,
             update_project,
             complete_project,
+            reopen_project,
+            list_completed_projects,
             soft_delete_project,
             restore_project,
             purge_project,
             create_section,
+            rename_section,
             soft_delete_section,
             restore_section,
             purge_section,

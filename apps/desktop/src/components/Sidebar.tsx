@@ -55,6 +55,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (activeView.kind !== "search") setSearchText("");
+  }, [activeView.kind]);
+
   const isSelected = (kind: ActiveView["kind"], id?: string) => {
     if (activeView.kind !== kind) return false;
     if (activeView.kind === "area" || activeView.kind === "project") {
@@ -87,7 +91,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
-  const topLevelProjects = structure.projects.filter((p) => !p.parent_project_id);
+  // A subproject whose parent was completed is listed at the top level so it stays reachable.
+  const activeIds = new Set(structure.projects.map((p) => p.id));
+  const topLevelProjects = structure.projects.filter(
+    (p) => !p.parent_project_id || !activeIds.has(p.parent_project_id),
+  );
   const childrenOf = (projectId: string) =>
     structure.projects.filter((p) => p.parent_project_id === projectId);
   const standaloneProjects = topLevelProjects.filter((p) => !p.area_id);
@@ -100,6 +108,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           onClick={() => onSelectView({ kind: "project", id: project.id })}
+          aria-current={active ? "page" : undefined}
           className={`w-full flex items-center gap-2 py-1.5 rounded-md text-left cursor-pointer transition-colors ${
             indent ? "pl-6 pr-2.5" : "px-2.5"
           }`}
@@ -127,6 +136,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   key={child.id}
                   type="button"
                   onClick={() => onSelectView({ kind: "project", id: child.id })}
+                  aria-current={childActive ? "page" : undefined}
                   className="w-full flex items-center gap-2 px-2 py-1 rounded-md text-left cursor-pointer transition-colors"
                   style={{
                     backgroundColor: childActive ? "var(--paper-active)" : "transparent",
@@ -244,6 +254,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               key={item.kind}
               type="button"
               onClick={() => onSelectView({ kind: item.kind })}
+              aria-current={active ? "page" : undefined}
               className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-left cursor-pointer transition-colors"
               style={{
                 backgroundColor: active ? "var(--paper-active)" : "transparent",
@@ -288,6 +299,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 type="button"
                 onClick={() => onSelectView({ kind: "area", id: area.id })}
+                aria-current={areaActive ? "page" : undefined}
                 className="w-full flex items-center gap-2 px-2.5 py-1 rounded-md text-left cursor-pointer transition-colors"
                 style={{
                   backgroundColor: areaActive ? "var(--paper-active)" : "transparent",

@@ -147,6 +147,7 @@ export const api = {
     call<void>("purge_checklist_item", { itemId }),
 
   createArea: (name: string) => call<Area>("create_area", { name }),
+  renameArea: (id: string, name: string) => call<Area>("rename_area", { id, name }),
   softDeleteArea: (id: string) => call<void>("soft_delete_area", { id }),
   restoreArea: (id: string) => call<Area>("restore_area", { id }),
   purgeArea: (id: string) => call<void>("purge_area", { id }),
@@ -174,12 +175,15 @@ export const api = {
   ) => call<Project>("update_project", { id, input }),
   completeProject: (id: string, completeChildren: boolean) =>
     call<Project>("complete_project", { id, completeChildren }),
+  reopenProject: (id: string) => call<Project>("reopen_project", { id }),
+  listCompletedProjects: () => call<Project[]>("list_completed_projects"),
   softDeleteProject: (id: string) => call<void>("soft_delete_project", { id }),
   restoreProject: (id: string) => call<Project>("restore_project", { id }),
   purgeProject: (id: string) => call<void>("purge_project", { id }),
 
   createSection: (projectId: string, name: string) =>
     call<Section>("create_section", { projectId, name }),
+  renameSection: (id: string, name: string) => call<Section>("rename_section", { id, name }),
   softDeleteSection: (id: string) => call<void>("soft_delete_section", { id }),
   restoreSection: (id: string) => call<Section>("restore_section", { id }),
   purgeSection: (id: string) => call<void>("purge_section", { id }),
@@ -322,7 +326,8 @@ export function formatShortDate(iso: string, todayIso: string): string {
   const diff = Math.round((target - tDate) / 86_400_000);
   if (diff === 1) return "Amanhã";
   if (diff === -1) return "Ontem";
-  return `${String(d).padStart(2, "0")}/${String(m).padStart(2, "0")}`;
+  const dayMonth = `${String(d).padStart(2, "0")}/${String(m).padStart(2, "0")}`;
+  return y === ty ? dayMonth : `${dayMonth}/${y}`;
 }
 
 export function localTodayIso(): string {

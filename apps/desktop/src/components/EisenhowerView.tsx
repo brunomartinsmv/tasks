@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { api, formatShortDate, localTodayIso } from "../api";
-import type { EisenhowerMatrix, Priority, StructureSummary, Task } from "../types";
+import type { EisenhowerMatrix, Priority, StructureSummary } from "../types";
 import { CheckIcon, FlagIcon } from "./Icons";
 import { QuickAdd } from "./QuickAdd";
 
@@ -9,7 +9,7 @@ interface EisenhowerViewProps {
   structure: StructureSummary;
   onChanged: () => void;
   onError?: (msg: string) => void;
-  onSelectTask?: (task: Task) => void;
+  onUndoable: (message: string, undo: () => Promise<unknown>) => void;
 }
 
 interface QuadrantMeta {
@@ -61,6 +61,7 @@ export const EisenhowerView: React.FC<EisenhowerViewProps> = ({
   structure,
   onChanged,
   onError,
+  onUndoable,
 }) => {
   const [dragOver, setDragOver] = useState<Priority | null>(null);
   const [addingIn, setAddingIn] = useState<Priority | null>(null);
@@ -189,6 +190,7 @@ export const EisenhowerView: React.FC<EisenhowerViewProps> = ({
                             setBusyId(task.id);
                             try {
                               await api.completeTask(task.id);
+                              onUndoable(`"${task.title}" concluída`, () => api.reopenTask(task.id));
                               onChanged();
                             } catch (err) {
                               onError?.(String(err));
