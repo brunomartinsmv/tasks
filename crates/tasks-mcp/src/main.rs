@@ -439,8 +439,43 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             }
         }
         "list_structure" => {
-            let structure = store.get_structure().map_err(|e| e.to_string())?;
+            let mut structure = store.get_structure().map_err(|e| e.to_string())?;
+            if args.get("include_completed").and_then(Value::as_bool) == Some(true) {
+                structure.projects = store.list_projects(true).map_err(|e| e.to_string())?;
+            }
             Ok(json!(structure))
+        }
+        "rename_area" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Campo obrigatório ausente: name".to_string())?;
+            let area = store.rename_area(id, name).map_err(|e| e.to_string())?;
+            Ok(json!({ "area": area }))
+        }
+        "rename_section" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Campo obrigatório ausente: name".to_string())?;
+            let section = store.rename_section(id, name).map_err(|e| e.to_string())?;
+            Ok(json!({ "section": section }))
+        }
+        "reopen_project" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let project = store.reopen_project(id).map_err(|e| e.to_string())?;
+            Ok(json!({ "project": project }))
         }
         "create_area" => {
             let name = args
@@ -854,6 +889,9 @@ fn is_known_tool(name: &str) -> bool {
             | "restore_task"
             | "manage_checklist"
             | "list_structure"
+            | "rename_area"
+            | "rename_section"
+            | "reopen_project"
             | "create_area"
             | "soft_delete_area"
             | "restore_area"
@@ -1049,8 +1087,48 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_structure",
-            "description": "Lista todas as Áreas, Projetos (incluindo subprojetos e progresso), Seções e Tags.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Lista todas as Áreas, Projetos ativos (incluindo subprojetos e progresso), Seções e Tags.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_completed": { "type": "boolean", "description": "Inclui também Projetos concluídos" }
+                }
+            }
+        },
+        {
+            "name": "rename_area",
+            "description": "Renomeia uma Área.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "name"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "rename_section",
+            "description": "Renomeia uma Seção.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "name"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "reopen_project",
+            "description": "Reabre um Projeto concluído (as Tarefas concluídas com ele continuam concluídas).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" }
+                }
+            }
         },
         {
             "name": "create_area",
@@ -1628,6 +1706,35 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Data inválida"));
+    }
+
+    #[test]
+    fn every_advertised_tool_is_known_and_dispatched() {
+        let store = TaskStore::open_in_memory().unwrap();
+        for tool in tool_definitions().as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            assert!(is_known_tool(name), "{name} ausente em is_known_tool");
+            if let Err(e) = dispatch_tool(&store, name, &json!({})) {
+                assert!(!e.contains("Ferramenta desconhecida"), "{name}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_finds_and_reopens_completed_project() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let created = dispatch_tool(&store, "create_project", &json!({ "name": "Artigo" })).unwrap();
+        let id = created["project"]["id"].as_str().unwrap();
+        dispatch_tool(&store, "complete_project", &json!({ "id": id })).unwrap();
+
+        let active = dispatch_tool(&store, "list_structure", &json!({})).unwrap();
+        assert!(active["projects"].as_array().unwrap().is_empty());
+        let all =
+            dispatch_tool(&store, "list_structure", &json!({ "include_completed": true })).unwrap();
+        assert_eq!(all["projects"][0]["id"], id);
+
+        let reopened = dispatch_tool(&store, "reopen_project", &json!({ "id": id })).unwrap();
+        assert_eq!(reopened["project"]["status"], "active");
     }
 
     #[test]

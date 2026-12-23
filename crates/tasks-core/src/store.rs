@@ -483,7 +483,8 @@ impl TaskStore {
         self.with_immediate_tx(|| {
             let now = Utc::now().to_rfc3339();
             let changed = self.conn.execute(
-                "UPDATE projects SET status = 'active', completed_at = NULL, updated_at = ?1 WHERE id = ?2",
+                "UPDATE projects SET status = 'active', completed_at = NULL, updated_at = ?1
+                 WHERE id = ?2 AND deleted_at IS NULL",
                 params![now, id],
             )?;
             if changed == 0 {
@@ -660,6 +661,14 @@ impl TaskStore {
                 project.progress_total = total;
             }
         }
+        Ok(projects)
+    }
+
+    /// Lists finished Projects (most recent first) so they can be reviewed and reopened.
+    pub fn list_completed_projects(&self) -> DomainResult<Vec<Project>> {
+        let mut projects = self.list_projects(true)?;
+        projects.retain(|p| p.status == ProjectStatus::Completed);
+        projects.sort_by_key(|p| std::cmp::Reverse(p.completed_at));
         Ok(projects)
     }
 
@@ -1380,9 +1389,31 @@ impl TaskStore {
         Ok(next_occurrence)
     }
 
+    /// Reopens a Task. If completing it spawned a recurring occurrence nobody touched yet, that
+    /// occurrence goes to the Trash so the series does not end up with two open Tasks.
     pub fn reopen_task(&self, id: &str) -> DomainResult<Task> {
         self.with_immediate_tx(|| {
             let now = Utc::now().to_rfc3339();
+            let withdrawn = self.conn.execute(
+                "UPDATE tasks SET deleted_at = ?1, deleted_batch_id = NULL, updated_at = ?1
+                 WHERE id = (SELECT spawned_next_id FROM tasks
+                             WHERE id = ?2 AND status = 'completed' AND deleted_at IS NULL)
+                   AND status = 'open' AND deleted_at IS NULL AND updated_at = created_at
+                   AND NOT EXISTS (SELECT 1 FROM focus_sessions f WHERE f.task_id = tasks.id)
+                   AND NOT EXISTS (SELECT 1 FROM countdowns c WHERE c.task_id = tasks.id)
+                   AND NOT EXISTS (SELECT 1 FROM checklist_items i
+                                   WHERE i.task_id = tasks.id AND (i.completed = 1 OR i.deleted_at IS NOT NULL))
+                   AND (SELECT COUNT(*) FROM checklist_items i WHERE i.task_id = tasks.id)
+                     = (SELECT COUNT(*) FROM checklist_items i WHERE i.task_id = ?2 AND i.deleted_at IS NULL)",
+                params![now, id],
+            )?;
+            if withdrawn == 1 {
+                // The next completion spawns a fresh occurrence from the Task as it is then.
+                self.conn.execute(
+                    "UPDATE tasks SET spawned_next_id = NULL WHERE id = ?1",
+                    params![id],
+                )?;
+            }
             let changed = self.conn.execute(
                 "UPDATE tasks SET status = 'open', completed_at = NULL, updated_at = ?1
                  WHERE id = ?2 AND deleted_at IS NULL",
@@ -2675,10 +2706,10 @@ mod tests {
         assert!(second.next_occurrence.is_none());
         assert_eq!(store.list_upcoming(today).unwrap().len(), 1);
 
-        // Even reopen -> complete again must NOT duplicate the still-alive successor!
+        // Even reopen -> complete again must leave a single open successor!
         store.reopen_task(&task.id).unwrap();
         let third = store.complete_task(&task.id, today).unwrap();
-        assert!(third.next_occurrence.is_none());
+        assert!(third.next_occurrence.is_some());
         assert_eq!(store.list_upcoming(today).unwrap().len(), 1);
     }
 
@@ -3069,5 +3100,94 @@ mod tests {
         assert_eq!(anytime[0].title, "Livre");
         assert_eq!(store.get_sidebar_counts(today).unwrap().anytime, 1);
         assert_eq!(store.list_open_tasks().unwrap().len(), 2);
+    }
+
+    fn daily_task(store: &TaskStore, day: NaiveDate) -> Task {
+        store
+            .create_task(CreateTaskInput {
+                title: "Regar plantas".into(),
+                planned_date: Some(day),
+                recurrence: Some(RecurrenceRule::Daily),
+                checklist_titles: vec!["Sala".into()],
+                ..Default::default()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn reopening_recurring_task_withdraws_untouched_successor() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let task = daily_task(&store, day);
+
+        store.complete_task(&task.id, day).unwrap();
+        store.reopen_task(&task.id).unwrap();
+        let open = store.list_open_tasks().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, task.id);
+
+        // Completing one day later schedules from the new completion date, not from the stale successor.
+        let next = store
+            .complete_task(&task.id, day + Duration::days(1))
+            .unwrap()
+            .next_occurrence
+            .unwrap();
+        assert_eq!(next.planned_date, Some(day + Duration::days(2)));
+        assert_eq!(store.list_open_tasks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reopening_recurring_task_keeps_successor_with_user_work() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+        let edited = daily_task(&store, day);
+        let next = store
+            .complete_task(&edited.id, day)
+            .unwrap()
+            .next_occurrence
+            .unwrap();
+        store
+            .update_task(
+                &next.id,
+                UpdateTaskInput {
+                    notes: Some("adubar".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.reopen_task(&edited.id).unwrap();
+        assert!(store.get_task(&next.id).unwrap().deleted_at.is_none());
+
+        let checked = daily_task(&store, day);
+        let next = store
+            .complete_task(&checked.id, day)
+            .unwrap()
+            .next_occurrence
+            .unwrap();
+        store.toggle_checklist_item(&next.checklist[0].id).unwrap();
+        store.reopen_task(&checked.id).unwrap();
+        assert!(store.get_task(&next.id).unwrap().deleted_at.is_none());
+    }
+
+    #[test]
+    fn completed_projects_can_be_listed_and_reopened() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let project = store
+            .create_project(CreateProjectInput {
+                name: "Artigo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store.complete_project(&project.id, false).unwrap();
+        assert!(store.list_projects(false).unwrap().is_empty());
+        assert_eq!(store.list_completed_projects().unwrap()[0].id, project.id);
+
+        store.reopen_project(&project.id).unwrap();
+        assert!(store.list_completed_projects().unwrap().is_empty());
+        assert_eq!(store.list_projects(false).unwrap().len(), 1);
+
+        store.soft_delete_project(&project.id).unwrap();
+        assert!(store.reopen_project(&project.id).is_err());
     }
 }

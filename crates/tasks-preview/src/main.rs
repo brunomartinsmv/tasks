@@ -622,6 +622,11 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
                 .unwrap_or(false);
             Ok(json!(store.complete_project_at(id, complete_children, today).map_err(map_err)?))
         }
+        "reopen_project" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
+            Ok(json!(store.reopen_project(id).map_err(map_err)?))
+        }
+        "list_completed_projects" => Ok(json!(store.list_completed_projects().map_err(map_err)?)),
         "soft_delete_project" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
             store.soft_delete_project(id).map_err(map_err)?;
@@ -643,6 +648,11 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
                 .ok_or("projectId ausente")?;
             let name = args.get("name").and_then(Value::as_str).ok_or("name ausente")?;
             Ok(json!(store.create_section(project_id, name).map_err(map_err)?))
+        }
+        "rename_section" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
+            let name = args.get("name").and_then(Value::as_str).ok_or("name ausente")?;
+            Ok(json!(store.rename_section(id, name).map_err(map_err)?))
         }
         "soft_delete_section" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
