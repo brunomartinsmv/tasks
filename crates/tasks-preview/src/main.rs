@@ -620,7 +620,27 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
                 .get("completeChildren")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            Ok(json!(store.complete_project_at(id, complete_children, today).map_err(map_err)?))
+            Ok(json!(
+                store
+                    .complete_project_cascade_at(id, complete_children, today)
+                    .map_err(map_err)?
+            ))
+        }
+        "undo_project_completion" => {
+            let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
+            let project_ids: Vec<String> = match args.get("projectIds") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
+            };
+            let task_ids: Vec<String> = match args.get("taskIds") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
+            };
+            Ok(json!(
+                store
+                    .undo_project_completion(id, &project_ids, &task_ids)
+                    .map_err(map_err)?
+            ))
         }
         "reopen_project" => {
             let id = args.get("id").and_then(Value::as_str).ok_or("id ausente")?;
@@ -925,5 +945,63 @@ mod tests {
         let id = t["id"].as_str().unwrap();
         let err = dispatch(&store, "purge_task", &json!({ "id": id })).unwrap_err();
         assert!(err.contains("Conflito"));
+    }
+
+    #[test]
+    fn complete_and_undo_project_completion_roundtrip_in_preview() {
+        let store = Mutex::new(TaskStore::open_in_memory().unwrap());
+        let parent = dispatch(
+            &store,
+            "create_project",
+            &json!({ "input": { "name": "Mestrado" } }),
+        )
+        .unwrap();
+        let parent_id = parent["id"].as_str().unwrap();
+        let child = dispatch(
+            &store,
+            "create_project",
+            &json!({ "input": { "name": "Cap 1", "parent_project_id": parent_id } }),
+        )
+        .unwrap();
+        let child_id = child["id"].as_str().unwrap();
+        let task = dispatch(
+            &store,
+            "create_task",
+            &json!({ "input": { "title": "Escrever", "project_id": child_id } }),
+        )
+        .unwrap();
+        let task_id = task["id"].as_str().unwrap();
+
+        let done = dispatch(
+            &store,
+            "complete_project",
+            &json!({ "id": parent_id, "completeChildren": true }),
+        )
+        .unwrap();
+        assert_eq!(done["project"]["status"], "completed");
+        assert_eq!(done["completed_project_ids"], json!([child_id]));
+        assert_eq!(done["completed_task_ids"], json!([task_id]));
+
+        let undone = dispatch(
+            &store,
+            "undo_project_completion",
+            &json!({
+                "id": parent_id,
+                "projectIds": done["completed_project_ids"],
+                "taskIds": done["completed_task_ids"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(undone["status"], "active");
+
+        let tasks = dispatch(
+            &store,
+            "list_tasks_by_view",
+            &json!({ "view": "project", "id": child_id }),
+        )
+        .unwrap();
+        assert_eq!(tasks.as_array().unwrap().len(), 1);
+        assert_eq!(tasks[0]["id"], task_id);
+        assert_eq!(tasks[0]["status"], "open");
     }
 }

@@ -9,9 +9,9 @@ use crate::db;
 use crate::error::{DomainError, DomainResult};
 use crate::model::{
     Area, CheckinStatus, ChecklistItem, CompleteTaskResult, CreateProjectInput, CreateTaskInput,
-    EisenhowerMatrix, Priority, Project, ProjectScheduleState, ProjectStatus, RecurrenceRule,
-    ScheduleState, Section, SidebarCounts, StructureSummary, Tag, Task, TaskStatus, TimeBlock,
-    TodayView, TrashBundle, UpdateProjectInput, UpdateTaskInput,
+    EisenhowerMatrix, Priority, Project, ProjectCompletion, ProjectScheduleState, ProjectStatus,
+    RecurrenceRule, ScheduleState, Section, SidebarCounts, StructureSummary, Tag, Task, TaskStatus,
+    TimeBlock, TodayView, TrashBundle, UpdateProjectInput, UpdateTaskInput,
 };
 use crate::recurrence::next_occurrence_date;
 
@@ -435,6 +435,20 @@ impl TaskStore {
         complete_children: bool,
         today: NaiveDate,
     ) -> DomainResult<Project> {
+        Ok(self
+            .complete_project_cascade_at(id, complete_children, today)?
+            .project)
+    }
+
+    pub fn complete_project_cascade_at(
+        &self,
+        id: &str,
+        complete_children: bool,
+        today: NaiveDate,
+    ) -> DomainResult<ProjectCompletion> {
+        let mut completed_project_ids = Vec::new();
+        let mut completed_task_ids = Vec::new();
+
         self.with_immediate_tx(|| {
             let proj = self.get_project(id)?;
             if proj.deleted_at.is_some() {
@@ -448,11 +462,22 @@ impl TaskStore {
             )?;
 
             if changed == 1 && complete_children {
-                self.conn.execute(
-                    "UPDATE projects SET status = 'completed', completed_at = ?1, updated_at = ?1
-                     WHERE parent_project_id = ?2 AND deleted_at IS NULL AND status = 'active'",
-                    params![now, id],
-                )?;
+                let child_ids: Vec<String> = {
+                    let mut stmt = self.conn.prepare(
+                        "SELECT id FROM projects
+                         WHERE parent_project_id = ?1 AND deleted_at IS NULL AND status = 'active'",
+                    )?;
+                    stmt.query_map(params![id], |r| r.get(0))?
+                        .collect::<Result<Vec<String>, _>>()?
+                };
+                if !child_ids.is_empty() {
+                    self.conn.execute(
+                        "UPDATE projects SET status = 'completed', completed_at = ?1, updated_at = ?1
+                         WHERE parent_project_id = ?2 AND deleted_at IS NULL AND status = 'active'",
+                        params![now, id],
+                    )?;
+                    completed_project_ids = child_ids;
+                }
 
                 // Complete open tasks one by one inside the transaction so recurring tasks keep their
                 // series alive as detached occurrences (preserving the finished project's area if any).
@@ -460,7 +485,9 @@ impl TaskStore {
                     let mut stmt = self.conn.prepare(
                         "SELECT id FROM tasks
                          WHERE deleted_at IS NULL AND status = 'open'
-                           AND (project_id = ?1 OR project_id IN (SELECT id FROM projects WHERE parent_project_id = ?1))",
+                           AND (project_id = ?1 OR project_id IN (
+                               SELECT id FROM projects WHERE parent_project_id = ?1 AND deleted_at IS NULL
+                           ))",
                     )?;
                     stmt.query_map(params![id], |r| r.get(0))?
                         .collect::<Result<Vec<String>, _>>()?
@@ -468,6 +495,7 @@ impl TaskStore {
                 let fallback_area = proj.area_id.clone();
                 for tid in open_task_ids {
                     self.complete_task_inner(&tid, today, true, fallback_area.clone())?;
+                    completed_task_ids.push(tid);
                 }
             }
 
@@ -476,7 +504,12 @@ impl TaskStore {
             }
             Ok(())
         })?;
-        self.get_project(id)
+
+        Ok(ProjectCompletion {
+            project: self.get_project(id)?,
+            completed_project_ids,
+            completed_task_ids,
+        })
     }
 
     pub fn reopen_project(&self, id: &str) -> DomainResult<Project> {
@@ -491,6 +524,61 @@ impl TaskStore {
                 return Err(DomainError::NotFound(format!("Projeto {id}")));
             }
             self.bump_revision()?;
+            Ok(())
+        })?;
+        self.get_project(id)
+    }
+
+    pub fn undo_project_completion(
+        &self,
+        id: &str,
+        project_ids: &[String],
+        task_ids: &[String],
+    ) -> DomainResult<Project> {
+        self.with_immediate_tx(|| {
+            let proj = self.get_project(id)?;
+            if proj.deleted_at.is_some() {
+                return Err(DomainError::NotFound(format!("Projeto {id}")));
+            }
+
+            let now = Utc::now().to_rfc3339();
+            let mut changed_projects = self.conn.execute(
+                "UPDATE projects SET status = 'active', completed_at = NULL, updated_at = ?1
+                 WHERE id = ?2 AND status = 'completed' AND deleted_at IS NULL",
+                params![now, id],
+            )?;
+
+            for child_id in project_ids {
+                changed_projects += self.conn.execute(
+                    "UPDATE projects SET status = 'active', completed_at = NULL, updated_at = ?1
+                     WHERE id = ?2 AND parent_project_id = ?3
+                       AND status = 'completed' AND deleted_at IS NULL",
+                    params![now, child_id, id],
+                )?;
+            }
+
+            for task_id in task_ids {
+                let eligible: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM tasks
+                         WHERE id = ?1 AND status = 'completed' AND deleted_at IS NULL
+                           AND (project_id = ?2 OR project_id IN (
+                               SELECT id FROM projects
+                               WHERE parent_project_id = ?2 AND deleted_at IS NULL
+                           ))",
+                        params![task_id, id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if eligible.is_some() {
+                    self.reopen_task(task_id)?;
+                }
+            }
+
+            if changed_projects > 0 {
+                self.bump_revision()?;
+            }
             Ok(())
         })?;
         self.get_project(id)
@@ -3189,5 +3277,275 @@ mod tests {
 
         store.soft_delete_project(&project.id).unwrap();
         assert!(store.reopen_project(&project.id).is_err());
+    }
+
+    #[test]
+    fn undo_project_completion_reopens_only_what_call_completed() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+        let parent = store
+            .create_project(CreateProjectInput {
+                name: "Mestrado".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let child_open = store
+            .create_project(CreateProjectInput {
+                name: "Cap 2".into(),
+                parent_project_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let child_prev_done = store
+            .create_project(CreateProjectInput {
+                name: "Cap 1".into(),
+                parent_project_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        store.complete_project_at(&child_prev_done.id, false, today).unwrap();
+
+        let t_parent_open = store
+            .create_task(CreateTaskInput {
+                title: "Revisar introdução".into(),
+                project_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let t_parent_prev_done = store
+            .create_task(CreateTaskInput {
+                title: "Definir tema".into(),
+                project_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        store.complete_task(&t_parent_prev_done.id, today).unwrap();
+
+        let t_child_open = store
+            .create_task(CreateTaskInput {
+                title: "Rodar malha".into(),
+                project_id: Some(child_open.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let t_child_prev_done = store
+            .create_task(CreateTaskInput {
+                title: "Baixar dados".into(),
+                project_id: Some(child_open.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        store.complete_task(&t_child_prev_done.id, today).unwrap();
+
+        let completion = store
+            .complete_project_cascade_at(&parent.id, true, today)
+            .unwrap();
+        assert_eq!(completion.project.status, ProjectStatus::Completed);
+        assert_eq!(completion.completed_project_ids, vec![child_open.id.clone()]);
+        assert_eq!(completion.completed_task_ids.len(), 2);
+        assert!(completion.completed_task_ids.contains(&t_parent_open.id));
+        assert!(completion.completed_task_ids.contains(&t_child_open.id));
+
+        let reopened = store
+            .undo_project_completion(
+                &completion.project.id,
+                &completion.completed_project_ids,
+                &completion.completed_task_ids,
+            )
+            .unwrap();
+        assert_eq!(reopened.status, ProjectStatus::Active);
+        assert_eq!(
+            store.get_project(&child_open.id).unwrap().status,
+            ProjectStatus::Active
+        );
+        assert_eq!(
+            store.get_project(&child_prev_done.id).unwrap().status,
+            ProjectStatus::Completed
+        );
+        assert_eq!(store.get_task(&t_parent_open.id).unwrap().status, TaskStatus::Open);
+        assert_eq!(store.get_task(&t_child_open.id).unwrap().status, TaskStatus::Open);
+        assert_eq!(
+            store.get_task(&t_parent_prev_done.id).unwrap().status,
+            TaskStatus::Completed
+        );
+        assert_eq!(
+            store.get_task(&t_child_prev_done.id).unwrap().status,
+            TaskStatus::Completed
+        );
+
+        // Completing only the project reports no cascaded ids and undo reopens just the project.
+        let solo = store
+            .complete_project_cascade_at(&parent.id, false, today)
+            .unwrap();
+        assert!(solo.completed_project_ids.is_empty());
+        assert!(solo.completed_task_ids.is_empty());
+        store
+            .undo_project_completion(
+                &solo.project.id,
+                &solo.completed_project_ids,
+                &solo.completed_task_ids,
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_project(&parent.id).unwrap().status,
+            ProjectStatus::Active
+        );
+
+        // Trashed child/task are skipped, and a trashed root project fails with NotFound.
+        let again = store
+            .complete_project_cascade_at(&parent.id, true, today)
+            .unwrap();
+        store.soft_delete_project(&child_open.id).unwrap();
+        store.soft_delete_task(&t_parent_open.id).unwrap();
+        store
+            .undo_project_completion(
+                &again.project.id,
+                &again.completed_project_ids,
+                &again.completed_task_ids,
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_project(&parent.id).unwrap().status,
+            ProjectStatus::Active
+        );
+        assert!(store.get_project(&child_open.id).unwrap().deleted_at.is_some());
+        assert_eq!(
+            store.get_project(&child_open.id).unwrap().status,
+            ProjectStatus::Completed
+        );
+        assert!(store.get_task(&t_parent_open.id).unwrap().deleted_at.is_some());
+        assert_eq!(
+            store.get_task(&t_parent_open.id).unwrap().status,
+            TaskStatus::Completed
+        );
+
+        store.soft_delete_project(&parent.id).unwrap();
+        assert!(matches!(
+            store.undo_project_completion(&parent.id, &[], &[]),
+            Err(DomainError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn undo_project_completion_handles_recurrence_and_ignores_foreign_ids() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let area = store.create_area("Pesquisa").unwrap();
+
+        // Untouched recurring occurrence is withdrawn so only one open occurrence remains.
+        let proj = store
+            .create_project(CreateProjectInput {
+                name: "Artigo".into(),
+                area_id: Some(area.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let rec = store
+            .create_task(CreateTaskInput {
+                title: "Backup".into(),
+                schedule_state: Some(ScheduleState::Scheduled),
+                planned_date: Some(today),
+                recurrence: Some(RecurrenceRule::Daily),
+                project_id: Some(proj.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Foreign project, child, and task that must never be touched when undoing `proj`.
+        let other = store
+            .create_project(CreateProjectInput {
+                name: "Outro".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let other_child = store
+            .create_project(CreateProjectInput {
+                name: "Outro filho".into(),
+                parent_project_id: Some(other.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let other_task = store
+            .create_task(CreateTaskInput {
+                title: "Tarefa alheia".into(),
+                project_id: Some(other_child.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        store.complete_project_at(&other.id, true, today).unwrap();
+
+        let completion = store.complete_project_cascade_at(&proj.id, true, today).unwrap();
+        assert_eq!(completion.completed_task_ids, vec![rec.id.clone()]);
+        assert_eq!(store.list_open_tasks().unwrap().len(), 1);
+
+        let mut forged_projects = completion.completed_project_ids.clone();
+        forged_projects.push(other.id.clone());
+        forged_projects.push(other_child.id.clone());
+        let mut forged_tasks = completion.completed_task_ids.clone();
+        forged_tasks.push(other_task.id.clone());
+
+        store
+            .undo_project_completion(&proj.id, &forged_projects, &forged_tasks)
+            .unwrap();
+
+        let open = store.list_open_tasks().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, rec.id);
+        assert_eq!(
+            store.get_project(&other.id).unwrap().status,
+            ProjectStatus::Completed
+        );
+        assert_eq!(
+            store.get_project(&other_child.id).unwrap().status,
+            ProjectStatus::Completed
+        );
+        assert_eq!(
+            store.get_task(&other_task.id).unwrap().status,
+            TaskStatus::Completed
+        );
+
+        // Edited recurring occurrence is preserved when undoing project completion.
+        let proj2 = store
+            .create_project(CreateProjectInput {
+                name: "Artigo 2".into(),
+                area_id: Some(area.id),
+                ..Default::default()
+            })
+            .unwrap();
+        let rec2 = store
+            .create_task(CreateTaskInput {
+                title: "Sincronizar".into(),
+                schedule_state: Some(ScheduleState::Scheduled),
+                planned_date: Some(today),
+                recurrence: Some(RecurrenceRule::Daily),
+                project_id: Some(proj2.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let c2 = store.complete_project_cascade_at(&proj2.id, true, today).unwrap();
+        let spawned = store
+            .list_open_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title == "Sincronizar" && t.id != rec2.id)
+            .unwrap();
+        store
+            .update_task(
+                &spawned.id,
+                UpdateTaskInput {
+                    notes: Some("ajustado manualmente".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        store
+            .undo_project_completion(&proj2.id, &c2.completed_project_ids, &c2.completed_task_ids)
+            .unwrap();
+        assert_eq!(store.get_task(&rec2.id).unwrap().status, TaskStatus::Open);
+        assert!(store.get_task(&spawned.id).unwrap().deleted_at.is_none());
+        assert_eq!(store.get_task(&spawned.id).unwrap().status, TaskStatus::Open);
     }
 }

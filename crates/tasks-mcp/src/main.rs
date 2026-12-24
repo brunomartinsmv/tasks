@@ -1725,7 +1725,13 @@ mod tests {
         let store = TaskStore::open_in_memory().unwrap();
         let created = dispatch_tool(&store, "create_project", &json!({ "name": "Artigo" })).unwrap();
         let id = created["project"]["id"].as_str().unwrap();
-        dispatch_tool(&store, "complete_project", &json!({ "id": id })).unwrap();
+        let completed = dispatch_tool(&store, "complete_project", &json!({ "id": id })).unwrap();
+        assert_eq!(
+            completed.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["project"]
+        );
+        assert_eq!(completed["project"]["id"], id);
+        assert_eq!(completed["project"]["status"], "completed");
 
         let active = dispatch_tool(&store, "list_structure", &json!({})).unwrap();
         assert!(active["projects"].as_array().unwrap().is_empty());
@@ -1735,6 +1741,18 @@ mod tests {
 
         let reopened = dispatch_tool(&store, "reopen_project", &json!({ "id": id })).unwrap();
         assert_eq!(reopened["project"]["status"], "active");
+
+        let cascade = dispatch_tool(
+            &store,
+            "complete_project",
+            &json!({ "id": id, "complete_children": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            cascade.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["project"]
+        );
+        assert_eq!(cascade["project"]["status"], "completed");
     }
 
     #[test]
