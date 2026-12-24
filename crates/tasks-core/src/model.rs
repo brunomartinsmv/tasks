@@ -396,6 +396,13 @@ pub struct CompleteTaskResult {
     pub next_occurrence: Option<Task>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectCompletion {
+    pub project: Project,
+    pub completed_project_ids: Vec<String>,
+    pub completed_task_ids: Vec<String>,
+}
+
 // -----------------------------------------------------------------------------
 // Phase 2: Habits, Focus Sessions (Pomodoro/Stopwatch), and Countdowns
 // -----------------------------------------------------------------------------

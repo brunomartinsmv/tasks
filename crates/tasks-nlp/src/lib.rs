@@ -563,6 +563,70 @@ fn next_weekday(today: NaiveDate, target_iso: u8, force_next_week: bool) -> Naiv
     today + Duration::days(delta)
 }
 
+/// Heuristic to avoid reading Portuguese feminine ordinals (`segunda versão`, `terça parte`)
+/// as weekdays when there is no preceding date context and no punctuation separating the words.
+fn is_ordinal_weekday_use(words: &[Word<'_>], used: &[bool], idx: usize, norm_word: &str) -> bool {
+    if !matches!(
+        norm_word,
+        "segunda" | "terca" | "quarta" | "quinta" | "sexta"
+    ) {
+        return false;
+    }
+    if trim_trailing_punct(words[idx].text) != words[idx].text {
+        return false;
+    }
+    let next_idx = idx + 1;
+    if next_idx >= words.len() || used[next_idx] {
+        return false;
+    }
+    let next = normalize_word(words[next_idx].text);
+    // "sexta via Zoom": here `via` is a preposition, so the weekday stands.
+    if next == "via"
+        && trim_trailing_punct(words[next_idx].text) == words[next_idx].text
+        && next_idx + 1 < words.len()
+        && !used[next_idx + 1]
+        && !matches!(
+            normalize_word(words[next_idx + 1].text).as_str(),
+            "de" | "da" | "do" | "das" | "dos"
+        )
+    {
+        return false;
+    }
+    matches!(
+        next.as_str(),
+        "versao"
+            | "versoes"
+            | "edicao"
+            | "edicoes"
+            | "parte"
+            | "partes"
+            | "etapa"
+            | "etapas"
+            | "fase"
+            | "fases"
+            | "parcela"
+            | "parcelas"
+            | "rodada"
+            | "rodadas"
+            | "revisao"
+            | "revisoes"
+            | "tentativa"
+            | "tentativas"
+            | "via"
+            | "vias"
+            | "opcao"
+            | "opcoes"
+            | "secao"
+            | "secoes"
+            | "temporada"
+            | "temporadas"
+            | "geracao"
+            | "geracoes"
+            | "camada"
+            | "camadas"
+    )
+}
+
 fn parse_date_at(
     words: &[Word<'_>],
     used: &[bool],
@@ -625,7 +689,9 @@ fn parse_date_at(
         _ => {}
     }
 
-    if let Some(wd) = parse_weekday(words[idx].text, has_date_context) {
+    if (has_date_context || !is_ordinal_weekday_use(words, used, idx, &w0))
+        && let Some(wd) = parse_weekday(words[idx].text, has_date_context)
+    {
         return Some((next_weekday(today, wd, false), 1));
     }
 
@@ -1327,5 +1393,123 @@ mod tests {
             "15/01/2027"
         );
         assert_eq!(parse("Viagem 15/12", today, &[]).spans[0].label, "15/12");
+    }
+
+    #[test]
+    fn ignores_portuguese_ordinals_before_ordinal_nouns() {
+        // Wednesday 2026-12-23 -> next Friday is 2026-12-25, next Monday is 2026-12-28.
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+
+        for input in [
+            "Revisar segunda versão",
+            "Revisar segunda versão.",
+            "Ler quarta edição",
+            "Fazer a terça parte",
+            "Enviar sexta parcela",
+            "Segunda via do RG",
+            "Pedir segunda via",
+        ] {
+            let parsed = parse(input, today, &[]);
+            assert_eq!(parsed.planned_date, None, "{input}");
+            assert_eq!(parsed.clean_title, input, "{input}");
+            assert!(parsed.spans.is_empty(), "{input}");
+        }
+
+        let via_with_priority = parse("Pedir segunda via p1", today, &[]);
+        assert_eq!(via_with_priority.planned_date, None);
+        assert_eq!(via_with_priority.priority, Some(Priority::P1));
+        assert_eq!(via_with_priority.clean_title, "Pedir segunda via");
+
+        for (input, expected_title) in [
+            ("Entregar segunda versão sexta", "Entregar segunda versão"),
+            (
+                "Pagar segunda via do boleto sexta",
+                "Pagar segunda via do boleto",
+            ),
+        ] {
+            let parsed = parse(input, today, &[]);
+            assert_eq!(
+                parsed.planned_date,
+                Some(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap()),
+                "{input}"
+            );
+            assert_eq!(parsed.clean_title, expected_title, "{input}");
+        }
+    }
+
+    #[test]
+    fn preserves_weekdays_with_context_punctuation_feira_or_ambiguous_nouns() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let monday = Some(NaiveDate::from_ymd_opt(2026, 12, 28).unwrap());
+
+        for (input, expected_title) in [
+            ("Reunião segunda", "Reunião"),
+            ("Reunião na segunda com orientador", "Reunião com orientador"),
+            ("Segunda reunião com Ana", "reunião com Ana"),
+            ("segunda-feira", ""),
+            ("Revisar segunda, versão final", "Revisar versão final"),
+        ] {
+            let parsed = parse(input, today, &[]);
+            assert_eq!(parsed.planned_date, monday, "{input}");
+            assert_eq!(parsed.clean_title, expected_title, "{input}");
+        }
+
+        let deadline = parse("prazo segunda", today, &[]);
+        assert_eq!(deadline.deadline, monday);
+        assert_eq!(deadline.planned_date, None);
+        assert_eq!(deadline.clean_title, "");
+
+        for (input, expected_day) in [
+            ("Segunda aula", 28),
+            ("Segunda prova", 28),
+            ("Segunda consulta", 28),
+            ("Segunda entrega", 28),
+        ] {
+            let parsed = parse(input, today, &[]);
+            assert_eq!(
+                parsed.planned_date,
+                Some(NaiveDate::from_ymd_opt(2026, 12, expected_day).unwrap()),
+                "{input}"
+            );
+        }
+
+        let zoom = parse("Reunião sexta via Zoom", today, &[]);
+        assert_eq!(
+            zoom.planned_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap())
+        );
+        assert_eq!(zoom.clean_title, "Reunião via Zoom");
+
+        let meet = parse("Reunião segunda via Meet", today, &[]);
+        assert_eq!(meet.planned_date, monday);
+        assert_eq!(meet.clean_title, "Reunião via Meet");
+
+        let teams = parse("Call quarta via Teams às 14h", today, &[]);
+        assert_eq!(
+            teams.planned_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 30).unwrap())
+        );
+        assert_eq!(
+            teams.time_block,
+            Some(TimeBlock {
+                start_minute: 14 * 60,
+                duration_minutes: 30
+            })
+        );
+        assert_eq!(teams.clean_title, "Call via Teams");
+
+        let zoom_class = parse("Aula quinta via Zoom 14h", today, &[]);
+        assert_eq!(
+            zoom_class.planned_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap())
+        );
+        assert_eq!(
+            zoom_class.time_block,
+            Some(TimeBlock {
+                start_minute: 14 * 60,
+                duration_minutes: 30
+            })
+        );
+        assert_eq!(zoom_class.clean_title, "Aula via Zoom");
     }
 }

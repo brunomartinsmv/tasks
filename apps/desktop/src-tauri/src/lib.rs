@@ -7,9 +7,10 @@ use tasks_core::{
     Area, CheckinHabitInput, ChecklistItem, CompleteTaskResult, CountdownView,
     CreateCountdownInput, CreateHabitInput, CreateProjectInput, CreateTaskInput, EisenhowerMatrix,
     FinishFocusInput, FinishFocusResult, FocusOverview, FocusSessionView, FocusSettings, Habit,
-    HabitCheckin, HabitWithStats, LogFocusInput, Priority, Project, ScheduleState, Section,
-    SidebarCounts, StartFocusInput, StructureSummary, Task, TaskStore, TodayView, TrashBundle,
-    UpdateCountdownInput, UpdateHabitInput, UpdateProjectInput, UpdateTaskInput,
+    HabitCheckin, HabitWithStats, LogFocusInput, Priority, Project, ProjectCompletion,
+    ScheduleState, Section, SidebarCounts, StartFocusInput, StructureSummary, Task, TaskStore,
+    TodayView, TrashBundle, UpdateCountdownInput, UpdateHabitInput, UpdateProjectInput,
+    UpdateTaskInput,
 };
 use tasks_nlp::ParsedInput;
 use tauri::{Emitter, State};
@@ -381,10 +382,25 @@ async fn complete_project(
     state: State<'_, AppState>,
     id: String,
     complete_children: bool,
+) -> Result<ProjectCompletion, String> {
+    with_store(state, move |store| {
+        store
+            .complete_project_cascade_at(&id, complete_children, today_local())
+            .map_err(map_err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn undo_project_completion(
+    state: State<'_, AppState>,
+    id: String,
+    project_ids: Vec<String>,
+    task_ids: Vec<String>,
 ) -> Result<Project, String> {
     with_store(state, move |store| {
         store
-            .complete_project_at(&id, complete_children, today_local())
+            .undo_project_completion(&id, &project_ids, &task_ids)
             .map_err(map_err)
     })
     .await
@@ -779,6 +795,7 @@ pub fn run() {
             create_project,
             update_project,
             complete_project,
+            undo_project_completion,
             reopen_project,
             list_completed_projects,
             soft_delete_project,

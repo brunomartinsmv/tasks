@@ -1,6 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { api, formatShortDate } from "../api";
-import type { ActiveView, Project, Section, StructureSummary, Task } from "../types";
+import type {
+  ActiveView,
+  Project,
+  ProjectCompletion,
+  Section,
+  StructureSummary,
+  Task,
+} from "../types";
 import { ConfirmButton, EditableName } from "./Common";
 import { FlagIcon, PlusIcon, ProgressRing, TrashIcon } from "./Icons";
 import { QuickAdd } from "./QuickAdd";
@@ -103,13 +110,16 @@ export const ProjectView: React.FC<ProjectViewProps> = ({
 
   const complete = async (includePending: boolean) => {
     setAskingCompletion(false);
-    const ok = await onAction(() => api.completeProject(project.id, includePending));
-    if (!ok) return;
+    const completed: { value: ProjectCompletion | null } = { value: null };
+    const ok = await onAction(async () => {
+      completed.value = await api.completeProject(project.id, includePending);
+    });
+    if (!ok || !completed.value) return;
+    const { project: done, completed_project_ids, completed_task_ids } = completed.value;
     onSelectView({ kind: "today" });
-    // Reopening the project does not reopen the tasks completed with it, so only offer undo when it is exact.
-    if (!includePending) {
-      onUndoable(`Projeto "${project.name}" concluído`, () => api.reopenProject(project.id));
-    }
+    onUndoable(`Projeto "${project.name}" concluído`, () =>
+      api.undoProjectCompletion(done.id, completed_project_ids, completed_task_ids),
+    );
   };
 
   const moveToTrash = async () => {

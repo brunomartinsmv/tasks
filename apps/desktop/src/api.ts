@@ -21,6 +21,7 @@ import type {
   ParsedInput,
   Priority,
   Project,
+  ProjectCompletion,
   ScheduleState,
   Section,
   SidebarCounts,
@@ -174,7 +175,9 @@ export const api = {
     },
   ) => call<Project>("update_project", { id, input }),
   completeProject: (id: string, completeChildren: boolean) =>
-    call<Project>("complete_project", { id, completeChildren }),
+    call<ProjectCompletion>("complete_project", { id, completeChildren }),
+  undoProjectCompletion: (id: string, projectIds: string[], taskIds: string[]) =>
+    call<Project>("undo_project_completion", { id, projectIds, taskIds }),
   reopenProject: (id: string) => call<Project>("reopen_project", { id }),
   listCompletedProjects: () => call<Project[]>("list_completed_projects"),
   softDeleteProject: (id: string) => call<void>("soft_delete_project", { id }),

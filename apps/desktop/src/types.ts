@@ -45,6 +45,12 @@ export interface Project {
   deleted_at: string | null;
 }
 
+export interface ProjectCompletion {
+  project: Project;
+  completed_project_ids: string[];
+  completed_task_ids: string[];
+}
+
 export interface Section {
   id: string;
   project_id: string;
