@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 use rusqlite::{OptionalExtension, Row, params};
 use uuid::Uuid;
 
@@ -7,7 +7,7 @@ use crate::model::{
     Countdown, CountdownDirection, CountdownView, CreateCountdownInput, ProjectStatus, TaskStatus,
     UpdateCountdownInput,
 };
-use crate::store::TaskStore;
+use crate::store::{TaskStore, parse_date_col, parse_dt, parse_opt_dt};
 
 impl TaskStore {
     pub fn create_countdown(
@@ -43,6 +43,10 @@ impl TaskStore {
                 )
             })?;
 
+            let repeat_yearly = input.repeat_yearly
+                && input.direction == CountdownDirection::Down
+                && input.project_id.is_none()
+                && input.task_id.is_none();
             let position = self.next_position("countdowns")?;
             self.conn.execute(
                 "INSERT INTO countdowns (id, title, notes, target_date, direction, repeat_yearly, pinned, project_id, task_id, position, created_at, updated_at)
@@ -53,7 +57,7 @@ impl TaskStore {
                     input.notes,
                     target_date.format("%Y-%m-%d").to_string(),
                     input.direction.as_str(),
-                    if input.repeat_yearly { 1 } else { 0 },
+                    if repeat_yearly { 1 } else { 0 },
                     if input.pinned { 1 } else { 0 },
                     input.project_id,
                     input.task_id,
@@ -120,6 +124,10 @@ impl TaskStore {
                 .target_date
                 .or(derived_date)
                 .unwrap_or(existing.target_date);
+            let repeat_yearly = repeat_yearly
+                && direction == CountdownDirection::Down
+                && project_id.is_none()
+                && task_id.is_none();
 
             let now = Utc::now().to_rfc3339();
             self.conn.execute(
@@ -303,12 +311,14 @@ impl TaskStore {
             }
         }
 
-        let effective_date =
-            if countdown.repeat_yearly && countdown.direction == CountdownDirection::Down {
-                next_yearly_date(base_date, today)
-            } else {
-                base_date
-            };
+        let effective_date = if countdown.repeat_yearly
+            && countdown.direction == CountdownDirection::Down
+            && linked_kind.is_none()
+        {
+            next_yearly_date(base_date, today)
+        } else {
+            base_date
+        };
 
         let days_delta = match countdown.direction {
             CountdownDirection::Down => (effective_date - today).num_days(),
@@ -344,16 +354,9 @@ fn next_yearly_date(base: NaiveDate, today: NaiveDate) -> NaiveDate {
     }
 }
 
-fn parse_dt(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
-}
-
 fn row_to_countdown(row: &Row<'_>) -> rusqlite::Result<Countdown> {
     let date_str: String = row.get(3)?;
-    let target_date = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
-        .unwrap_or_else(|_| Utc::now().date_naive());
+    let target_date = parse_date_col(&date_str, 3)?;
     let deleted_at: Option<String> = row.get(12)?;
 
     Ok(Countdown {
@@ -367,9 +370,9 @@ fn row_to_countdown(row: &Row<'_>) -> rusqlite::Result<Countdown> {
         project_id: row.get(7)?,
         task_id: row.get(8)?,
         position: row.get(9)?,
-        created_at: parse_dt(&row.get::<_, String>(10)?),
-        updated_at: parse_dt(&row.get::<_, String>(11)?),
-        deleted_at: deleted_at.as_deref().map(parse_dt),
+        created_at: parse_dt(&row.get::<_, String>(10)?, 10)?,
+        updated_at: parse_dt(&row.get::<_, String>(11)?, 11)?,
+        deleted_at: parse_opt_dt(deleted_at, 12)?,
     })
 }
 
@@ -477,5 +480,67 @@ mod tests {
             .unwrap();
         assert_eq!(created.effective_date, future_target);
         assert_eq!(created.days_delta, (future_target - today).num_days());
+    }
+
+    #[test]
+    fn linked_and_count_up_countdowns_clear_repeat_yearly_and_reject_corrupt_date() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let past_deadline = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
+        let proj = store
+            .create_project(CreateProjectInput {
+                name: "Artigo".into(),
+                deadline: Some(past_deadline),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let linked = store
+            .create_countdown(
+                CreateCountdownInput {
+                    title: "Prazo passado".into(),
+                    notes: String::new(),
+                    target_date: None,
+                    direction: CountdownDirection::Down,
+                    repeat_yearly: true,
+                    pinned: false,
+                    project_id: Some(proj.id.clone()),
+                    task_id: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!linked.countdown.repeat_yearly);
+        assert_eq!(linked.effective_date, past_deadline);
+        assert!(linked.days_delta < 0);
+
+        let up = store
+            .create_countdown(
+                CreateCountdownInput {
+                    title: "Sem açúcar".into(),
+                    notes: String::new(),
+                    target_date: Some(past_deadline),
+                    direction: CountdownDirection::Up,
+                    repeat_yearly: true,
+                    pinned: false,
+                    project_id: None,
+                    task_id: None,
+                },
+                today,
+            )
+            .unwrap();
+        assert!(!up.countdown.repeat_yearly);
+
+        store
+            .conn
+            .execute(
+                "UPDATE countdowns SET target_date = 'invalid-date' WHERE id = ?1",
+                [&up.countdown.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.list_countdowns(today),
+            Err(DomainError::Database(_))
+        ));
     }
 }

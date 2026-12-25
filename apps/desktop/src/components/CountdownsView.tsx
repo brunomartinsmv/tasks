@@ -56,6 +56,7 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
 
   const handleLinkChange = (val: string) => {
     setLinkValue(val);
+    if (val) setRepeatYearly(false);
     if (val.startsWith("p:")) {
       const p = projectsWithDeadlines.find((x) => x.id === val.slice(2));
       if (p) {
@@ -76,11 +77,12 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
   const openForm = (view: CountdownView | null) => {
     const cd = view?.countdown;
     const link = cd?.project_id ? `p:${cd.project_id}` : cd?.task_id ? `t:${cd.task_id}` : "";
+    const dir = cd?.direction ?? "down";
     setEditingId(cd?.id ?? null);
     setTitle(cd?.title ?? "");
     setTargetDate(cd?.target_date ?? localTodayIso());
-    setDirection(cd?.direction ?? "down");
-    setRepeatYearly(cd?.repeat_yearly ?? false);
+    setDirection(dir);
+    setRepeatYearly(Boolean(cd?.repeat_yearly) && dir === "down" && !link);
     setPinned(cd?.pinned ?? true);
     setLinkValue(link);
     setSavedLink(link);
@@ -92,7 +94,8 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
     e.preventDefault();
     if (!title.trim() && !linkValue) return;
     try {
-      const input = { direction, repeat_yearly: repeatYearly, pinned };
+      const effectiveRepeatYearly = direction === "down" && !linkValue ? repeatYearly : false;
+      const input = { direction, repeat_yearly: effectiveRepeatYearly, pinned };
       const link = {
         project_id: linkValue.startsWith("p:") ? linkValue.slice(2) : null,
         task_id: linkValue.startsWith("t:") ? linkValue.slice(2) : null,
@@ -214,7 +217,11 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
               <span style={{ color: "var(--ink-muted)" }}>Modo</span>
               <select
                 value={direction}
-                onChange={(e) => setDirection(e.target.value as CountdownDirection)}
+                onChange={(e) => {
+                  const next = e.target.value as CountdownDirection;
+                  setDirection(next);
+                  if (next === "up") setRepeatYearly(false);
+                }}
                 className="rounded px-2 py-1 bg-transparent border border-[var(--hairline)]"
               >
                 <option value="down">Contagem regressiva</option>
@@ -307,7 +314,9 @@ export const CountdownsView: React.FC<CountdownsViewProps> = ({
                         {view.linked_kind === "project" ? "Projeto" : "Tarefa"}
                       </span>
                     )}
-                    {countdown.repeat_yearly && <span>Anual</span>}
+                    {countdown.repeat_yearly &&
+                      countdown.direction === "down" &&
+                      !view.linked_name && <span>Anual</span>}
                   </div>
 
                   <div className="mt-3 flex items-center gap-2 text-xs">

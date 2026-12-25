@@ -57,11 +57,21 @@ function computeWallElapsed(sessionView: FocusSessionView): number {
   return Math.max(0, Math.floor((refMs - startMs) / 1000) - (paused_seconds || 0));
 }
 
+let sharedAudioCtx: AudioContext | null = null;
+
 function playSoftBellChime() {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => {});
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = "sine";
@@ -71,6 +81,10 @@ function playSoftBellChime() {
     gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 1.1);
     osc.connect(gain);
     gain.connect(ctx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
     osc.start();
     osc.stop(ctx.currentTime + 1.15);
   } catch {
@@ -106,6 +120,7 @@ export default function App() {
   const [breakRemainingSeconds, setBreakRemainingSeconds] = useState<number | null>(null);
   const [completedCycles, setCompletedCycles] = useState(0);
   const autoFinishingRef = useRef(false);
+  const autoFinishFailedIdRef = useRef<string | null>(null);
   const finishingFocusRef = useRef(false);
   const refreshSeqRef = useRef(0);
 
@@ -289,8 +304,8 @@ export default function App() {
   }, [refresh]);
 
   const finishActiveFocus = useCallback(
-    async (completed: boolean) => {
-      if (!activeFocus || finishingFocusRef.current) return;
+    async (completed: boolean): Promise<boolean> => {
+      if (!activeFocus || finishingFocusRef.current) return false;
       finishingFocusRef.current = true;
       let elapsed = Math.max(1, computeWallElapsed(activeFocus));
       if (
@@ -302,8 +317,9 @@ export default function App() {
       const id = activeFocus.session.id;
       const mode = activeFocus.session.mode;
       try {
-        await runAction(async () => {
+        const ok = await runAction(async () => {
           await api.finishFocusSession({ id, elapsed_seconds: elapsed, completed });
+          autoFinishFailedIdRef.current = null;
           setActiveFocus(null);
           setElapsedSeconds(0);
           if (completed && mode === "pomodoro") {
@@ -312,12 +328,19 @@ export default function App() {
           }
           await refresh();
         });
+        return ok;
       } finally {
         finishingFocusRef.current = false;
       }
     },
     [activeFocus, refresh, runAction],
   );
+
+  // Reset auto-finish error guard when the active focus session changes
+  const activeFocusId = activeFocus?.session.id ?? null;
+  useEffect(() => {
+    autoFinishFailedIdRef.current = null;
+  }, [activeFocusId]);
 
   // Wall-clock tick for active focus session (accurate even after App Nap or hidden tab)
   const focusPaused = activeFocus?.session.paused_at !== null && activeFocus !== null;
@@ -344,12 +367,18 @@ export default function App() {
       activeFocus.session.mode === "pomodoro" &&
       activeFocus.session.planned_seconds !== null &&
       elapsedSeconds >= activeFocus.session.planned_seconds &&
-      !autoFinishingRef.current
+      !autoFinishingRef.current &&
+      autoFinishFailedIdRef.current !== activeFocus.session.id
     ) {
+      const sessionId = activeFocus.session.id;
       autoFinishingRef.current = true;
-      void finishActiveFocus(true).finally(() => {
-        autoFinishingRef.current = false;
-      });
+      void finishActiveFocus(true)
+        .then((ok) => {
+          if (!ok) autoFinishFailedIdRef.current = sessionId;
+        })
+        .finally(() => {
+          autoFinishingRef.current = false;
+        });
     }
   }, [activeFocus, focusPaused, elapsedSeconds, finishActiveFocus]);
 
@@ -619,8 +648,8 @@ export default function App() {
                     <span
                       className="w-4 h-4 rounded-full flex items-center justify-center shrink-0"
                       style={{
-                        border: `1.4px solid ${isDone ? "var(--accent)" : "var(--hairline-strong)"}`,
-                        backgroundColor: isDone ? "var(--accent)" : "transparent",
+                        border: `1.4px solid ${isDone ? "var(--accent-bg)" : "var(--hairline-strong)"}`,
+                        backgroundColor: isDone ? "var(--accent-bg)" : "transparent",
                         color: isDone ? "#ffffff" : "var(--ink-muted)",
                       }}
                     >
@@ -702,8 +731,8 @@ export default function App() {
 
     if (activeView.kind === "area") {
       heading = "Área não encontrada";
-      defaultAreaId = activeView.id;
-      defaultScheduleState = "anytime";
+      defaultAreaId = activeArea ? activeArea.id : null;
+      defaultScheduleState = activeArea ? "anytime" : null;
     } else if (activeView.kind === "search") {
       heading = `Busca: "${activeView.query}"`;
     } else if (activeView.kind === "tag") {
@@ -790,17 +819,19 @@ export default function App() {
           </section>
         )}
 
-        {activeView.kind !== "logbook" && activeView.kind !== "search" && (
-          <div className="mb-6">
-            <QuickAdd
-              existingProjects={structure.projects}
-              defaultAreaId={defaultAreaId}
-              defaultScheduleState={defaultScheduleState}
-              onCreated={() => void refresh()}
-              onError={(msg) => setErrorMsg(msg)}
-            />
-          </div>
-        )}
+        {activeView.kind !== "logbook" &&
+          activeView.kind !== "search" &&
+          !(activeView.kind === "area" && !activeArea) && (
+            <div className="mb-6">
+              <QuickAdd
+                existingProjects={structure.projects}
+                defaultAreaId={defaultAreaId}
+                defaultScheduleState={defaultScheduleState}
+                onCreated={() => void refresh()}
+                onError={(msg) => setErrorMsg(msg)}
+              />
+            </div>
+          )}
 
         {listedProjects.length > 0 && (
           <div className="mb-6 grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -869,14 +900,20 @@ export default function App() {
 
         {activeView.kind === "today" ? (
           renderTodayContent()
-        ) : activeView.kind === "eisenhower" && eisenhower ? (
-          <EisenhowerView
-            matrix={eisenhower}
-            structure={structure}
-            onChanged={() => void refresh()}
-            onError={setErrorMsg}
-            onUndoable={offerUndo}
-          />
+        ) : activeView.kind === "eisenhower" ? (
+          eisenhower ? (
+            <EisenhowerView
+              matrix={eisenhower}
+              structure={structure}
+              onChanged={() => void refresh()}
+              onError={setErrorMsg}
+              onUndoable={offerUndo}
+            />
+          ) : (
+            <p className="max-w-[760px] mx-auto py-12 text-sm" style={{ color: "var(--ink-muted)" }}>
+              Carregando...
+            </p>
+          )
         ) : activeView.kind === "habits" ? (
           <HabitsView
             habits={habits}
@@ -886,30 +923,36 @@ export default function App() {
             onError={setErrorMsg}
             onUndoable={offerUndo}
           />
-        ) : activeView.kind === "focus" && focusOverview ? (
-          <FocusView
-            overview={focusOverview}
-            openTasks={openTasksForPicker}
-            habits={habits.filter((h) => !h.habit.archived)}
-            activeSession={activeFocus}
-            displaySeconds={displayFocusSeconds}
-            elapsedSeconds={elapsedSeconds}
-            paused={focusPaused}
-            breakRemainingSeconds={breakRemainingSeconds}
-            breakTotalSeconds={breakTotalSeconds}
-            lastCompletedCycles={completedCycles}
-            onStart={(p) => void handleStartFocus(p)}
-            onTogglePause={() => void handleTogglePause()}
-            onComplete={() => void finishActiveFocus(true)}
-            onInterrupt={() => void finishActiveFocus(false)}
-            onStartBreak={(mins) => {
-              setBreakTotalSeconds(mins * 60);
-              setBreakEndsAtMs(Date.now() + mins * 60 * 1000);
-            }}
-            onStopBreak={() => setBreakEndsAtMs(null)}
-            onSettingsSaved={() => void refresh()}
-            onError={(msg) => setErrorMsg(msg)}
-          />
+        ) : activeView.kind === "focus" ? (
+          focusOverview ? (
+            <FocusView
+              overview={focusOverview}
+              openTasks={openTasksForPicker}
+              habits={habits.filter((h) => !h.habit.archived)}
+              activeSession={activeFocus}
+              displaySeconds={displayFocusSeconds}
+              elapsedSeconds={elapsedSeconds}
+              paused={focusPaused}
+              breakRemainingSeconds={breakRemainingSeconds}
+              breakTotalSeconds={breakTotalSeconds}
+              lastCompletedCycles={completedCycles}
+              onStart={(p) => void handleStartFocus(p)}
+              onTogglePause={() => void handleTogglePause()}
+              onComplete={() => void finishActiveFocus(true)}
+              onInterrupt={() => void finishActiveFocus(false)}
+              onStartBreak={(mins) => {
+                setBreakTotalSeconds(mins * 60);
+                setBreakEndsAtMs(Date.now() + mins * 60 * 1000);
+              }}
+              onStopBreak={() => setBreakEndsAtMs(null)}
+              onSettingsSaved={() => void refresh()}
+              onError={(msg) => setErrorMsg(msg)}
+            />
+          ) : (
+            <p className="max-w-[760px] mx-auto py-12 text-sm" style={{ color: "var(--ink-muted)" }}>
+              Carregando...
+            </p>
+          )
         ) : activeView.kind === "countdowns" ? (
           <CountdownsView
             countdowns={countdowns}
@@ -941,8 +984,14 @@ export default function App() {
               Projeto não encontrado.
             </p>
           )
-        ) : activeView.kind === "trash" && trash ? (
-          <TrashView trash={trash} onAction={(fn) => void mutate(fn)} />
+        ) : activeView.kind === "trash" ? (
+          trash ? (
+            <TrashView trash={trash} onAction={(fn) => void mutate(fn)} />
+          ) : (
+            <p className="max-w-[760px] mx-auto py-12 text-sm" style={{ color: "var(--ink-muted)" }}>
+              Carregando...
+            </p>
+          )
         ) : (
           renderGenericList()
         )}

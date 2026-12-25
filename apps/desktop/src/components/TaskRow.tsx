@@ -297,8 +297,8 @@ export const TaskRow: React.FC<TaskRowProps> = ({
           aria-label={isCompleted ? "Reabrir tarefa" : "Concluir tarefa"}
           className="mt-1 w-[18px] h-[18px] rounded-full flex items-center justify-center shrink-0 cursor-pointer"
           style={{
-            border: `1.5px solid ${isCompleted ? "var(--accent)" : priorityColor[task.priority]}`,
-            backgroundColor: isCompleted ? "var(--accent)" : "transparent",
+            border: `1.5px solid ${isCompleted ? "var(--accent-bg)" : priorityColor[task.priority]}`,
+            backgroundColor: isCompleted ? "var(--accent-bg)" : "transparent",
             color: "#ffffff",
           }}
         >
@@ -359,8 +359,8 @@ export const TaskRow: React.FC<TaskRowProps> = ({
                   }}
                   className="w-3.5 h-3.5 rounded-sm flex items-center justify-center shrink-0 cursor-pointer"
                   style={{
-                    border: `1.25px solid ${item.completed ? "var(--accent)" : "var(--ink-faint)"}`,
-                    backgroundColor: item.completed ? "var(--accent)" : "transparent",
+                    border: `1.25px solid ${item.completed ? "var(--accent-bg)" : "var(--ink-faint)"}`,
+                    backgroundColor: item.completed ? "var(--accent-bg)" : "transparent",
                     color: "#ffffff",
                   }}
                 >
@@ -464,7 +464,9 @@ export const TaskRow: React.FC<TaskRowProps> = ({
             }}
             className="rounded px-1.5 py-0.5 bg-transparent border border-[var(--hairline)]"
           >
-            <option value="inbox">Inbox</option>
+            {((!task.project_id && !task.area_id) || task.schedule_state === "inbox") && (
+              <option value="inbox">Inbox</option>
+            )}
             <option value="scheduled">Agendada</option>
             <option value="anytime">Qualquer hora</option>
             <option value="someday">Algum dia</option>

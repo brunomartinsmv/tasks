@@ -10,27 +10,25 @@ use crate::model::{
     FocusOverview, FocusSession, FocusSessionView, FocusSettings, FocusStatus, LogFocusInput,
     StartFocusInput,
 };
-use crate::store::TaskStore;
+use crate::store::{TaskStore, parse_dt, parse_opt_dt};
 
 impl TaskStore {
     pub fn get_focus_settings(&self) -> DomainResult<FocusSettings> {
-        let get_u16 = |key: &str, default: u16| -> u16 {
-            self.conn
+        let get_u16 = |key: &str, default: u16| -> DomainResult<u16> {
+            let raw = self
+                .conn
                 .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
                     r.get::<_, String>(0)
                 })
-                .optional()
-                .ok()
-                .flatten()
-                .and_then(|v| v.parse::<u16>().ok())
-                .unwrap_or(default)
+                .optional()?;
+            Ok(raw.and_then(|v| v.parse::<u16>().ok()).unwrap_or(default))
         };
 
         Ok(FocusSettings {
-            work_minutes: get_u16("focus_work_minutes", 25).clamp(1, 180),
-            short_break_minutes: get_u16("focus_short_break_minutes", 5).clamp(1, 60),
-            long_break_minutes: get_u16("focus_long_break_minutes", 15).clamp(1, 90),
-            cycles_before_long_break: (get_u16("focus_cycles_before_long_break", 4).clamp(1, 12))
+            work_minutes: get_u16("focus_work_minutes", 25)?.clamp(1, 180),
+            short_break_minutes: get_u16("focus_short_break_minutes", 5)?.clamp(1, 60),
+            long_break_minutes: get_u16("focus_long_break_minutes", 15)?.clamp(1, 90),
+            cycles_before_long_break: (get_u16("focus_cycles_before_long_break", 4)?.clamp(1, 12))
                 as u8,
         })
     }
@@ -71,34 +69,42 @@ impl TaskStore {
         Ok(clean)
     }
 
-    pub fn start_focus_session(
+    fn validate_focus_target(
         &self,
-        input: StartFocusInput,
-        today: NaiveDate,
-    ) -> DomainResult<FocusSessionView> {
-        if input.task_id.is_some() && input.habit_id.is_some() {
+        task_id: &Option<String>,
+        habit_id: &Option<String>,
+    ) -> DomainResult<()> {
+        if task_id.is_some() && habit_id.is_some() {
             return Err(DomainError::InvalidInput(
                 "Uma Sessão de foco pode ser vinculada a uma Tarefa ou a um Hábito, não ambos"
                     .into(),
             ));
         }
+        if let Some(tid) = task_id {
+            let task = self.get_task(tid)?;
+            if task.deleted_at.is_some() {
+                return Err(DomainError::NotFound(format!("Tarefa {tid}")));
+            }
+        }
+        if let Some(hid) = habit_id {
+            let habit = self.get_habit(hid)?;
+            if habit.deleted_at.is_some() {
+                return Err(DomainError::NotFound(format!("Hábito {hid}")));
+            }
+        }
+        Ok(())
+    }
 
+    pub fn start_focus_session(
+        &self,
+        input: StartFocusInput,
+        today: NaiveDate,
+    ) -> DomainResult<FocusSessionView> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
 
         self.with_immediate_tx(|| {
-            if let Some(ref tid) = input.task_id {
-                let task = self.get_task(tid)?;
-                if task.deleted_at.is_some() {
-                    return Err(DomainError::NotFound(format!("Tarefa {tid}")));
-                }
-            }
-            if let Some(ref hid) = input.habit_id {
-                let habit = self.get_habit(hid)?;
-                if habit.deleted_at.is_some() {
-                    return Err(DomainError::NotFound(format!("Hábito {hid}")));
-                }
-            }
+            self.validate_focus_target(&input.task_id, &input.habit_id)?;
 
             // Record real elapsed seconds on any previously running session before interrupting it.
             let mut stmt = self.conn.prepare(
@@ -283,29 +289,12 @@ impl TaskStore {
                 "Duração da Sessão de foco deve estar entre 1 e 720 minutos".into(),
             ));
         }
-        if input.task_id.is_some() && input.habit_id.is_some() {
-            return Err(DomainError::InvalidInput(
-                "Uma Sessão de foco pode ser vinculada a uma Tarefa ou a um Hábito, não ambos"
-                    .into(),
-            ));
-        }
 
         let id = Uuid::new_v4().to_string();
         let mut habit_checkin_updated = None;
 
         self.with_immediate_tx(|| {
-            if let Some(ref tid) = input.task_id {
-                let task = self.get_task(tid)?;
-                if task.deleted_at.is_some() {
-                    return Err(DomainError::NotFound(format!("Tarefa {tid}")));
-                }
-            }
-            if let Some(ref hid) = input.habit_id {
-                let habit = self.get_habit(hid)?;
-                if habit.deleted_at.is_some() {
-                    return Err(DomainError::NotFound(format!("Hábito {hid}")));
-                }
-            }
+            self.validate_focus_target(&input.task_id, &input.habit_id)?;
 
             let secs = (input.duration_minutes as u32) * 60;
             let ended = Utc::now();
@@ -365,17 +354,20 @@ impl TaskStore {
 
         let week_start = today - Duration::days(6);
         let week_start_str = week_start.format("%Y-%m-%d").to_string();
+        let legacy_utc_floor_str = (week_start - Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
         let today_str = today.format("%Y-%m-%d").to_string();
 
         let mut stmt = self.conn.prepare(
             "SELECT id, mode, status, planned_seconds, elapsed_seconds, started_at, ended_at, paused_at, paused_seconds, task_id, habit_id, notes, local_date
              FROM focus_sessions
              WHERE status != 'running'
-               AND COALESCE(local_date, substr(started_at, 1, 10)) >= ?1
+               AND (local_date >= ?1 OR (local_date IS NULL AND substr(started_at, 1, 10) >= ?2))
              ORDER BY started_at DESC",
         )?;
         let week_rows = stmt
-            .query_map(params![week_start_str], |row| {
+            .query_map(params![week_start_str, legacy_utc_floor_str], |row| {
                 let s = row_to_focus_session(row)?;
                 let local_date: Option<String> = row.get(12)?;
                 Ok((s, local_date))
@@ -408,8 +400,7 @@ impl TaskStore {
                 }
             }
 
-            let view = self.hydrate_focus_session(s.clone())?;
-            let (proj_id, area_id) = self.resolve_session_lineage(s);
+            let (view, proj_id, area_id) = self.hydrate_focus_session_with_lineage(s.clone())?;
             let area_label = view
                 .area_name
                 .clone()
@@ -494,8 +485,10 @@ impl TaskStore {
         elapsed_seconds: u32,
         today: NaiveDate,
     ) -> DomainResult<Option<crate::model::HabitCheckin>> {
-        let Ok(habit) = self.get_habit(habit_id) else {
-            return Ok(None);
+        let habit = match self.get_habit(habit_id) {
+            Ok(h) => h,
+            Err(DomainError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
         };
         if habit.deleted_at.is_some() || habit.archived {
             return Ok(None);
@@ -525,37 +518,20 @@ impl TaskStore {
         Ok(None)
     }
 
-    fn resolve_session_lineage(&self, s: &FocusSession) -> (Option<String>, Option<String>) {
-        if let Some(ref tid) = s.task_id
-            && let Ok(task) = self.get_task(tid)
-        {
-            if let Some(ref pid) = task.project_id
-                && let Ok(proj) = self.get_project(pid)
-            {
-                let area_id = if proj.area_id.is_some() {
-                    proj.area_id.clone()
-                } else if let Some(ref ppid) = proj.parent_project_id {
-                    self.get_project(ppid).ok().and_then(|p| p.area_id)
-                } else {
-                    None
-                };
-                return (Some(proj.id), area_id);
-            }
-            return (None, task.area_id);
-        }
-        if let Some(ref hid) = s.habit_id
-            && let Ok(habit) = self.get_habit(hid)
-        {
-            return (None, habit.area_id);
-        }
-        (None, None)
+    fn hydrate_focus_session(&self, session: FocusSession) -> DomainResult<FocusSessionView> {
+        Ok(self.hydrate_focus_session_with_lineage(session)?.0)
     }
 
-    fn hydrate_focus_session(&self, session: FocusSession) -> DomainResult<FocusSessionView> {
+    fn hydrate_focus_session_with_lineage(
+        &self,
+        session: FocusSession,
+    ) -> DomainResult<(FocusSessionView, Option<String>, Option<String>)> {
         let mut target_label = None;
         let mut target_kind = None;
         let mut project_name = None;
         let mut area_name = None;
+        let mut project_id = None;
+        let mut area_id = None;
 
         if let Some(ref tid) = session.task_id
             && let Ok(task) = self.get_task(tid)
@@ -565,10 +541,12 @@ impl TaskStore {
             if let Some(ref pid) = task.project_id
                 && let Ok(proj) = self.get_project(pid)
             {
+                project_id = Some(proj.id.clone());
                 if let Some(ref ppid) = proj.parent_project_id
                     && let Ok(parent) = self.get_project(ppid)
                 {
                     project_name = Some(format!("{} / {}", parent.name, proj.name));
+                    area_id = parent.area_id.clone();
                     if let Some(ref aid) = parent.area_id
                         && let Ok(area) = self.get_area(aid)
                     {
@@ -576,22 +554,25 @@ impl TaskStore {
                     }
                 } else {
                     project_name = Some(proj.name);
+                    area_id = proj.area_id.clone();
                     if let Some(ref aid) = proj.area_id
                         && let Ok(area) = self.get_area(aid)
                     {
                         area_name = Some(area.name);
                     }
                 }
-            } else if let Some(ref aid) = task.area_id
-                && let Ok(area) = self.get_area(aid)
-            {
-                area_name = Some(area.name);
+            } else if let Some(ref aid) = task.area_id {
+                area_id = Some(aid.clone());
+                if let Ok(area) = self.get_area(aid) {
+                    area_name = Some(area.name);
+                }
             }
         } else if let Some(ref hid) = session.habit_id
             && let Ok(habit) = self.get_habit(hid)
         {
             target_label = Some(habit.name);
             target_kind = Some("habit".into());
+            area_id = habit.area_id.clone();
             if let Some(ref aid) = habit.area_id
                 && let Ok(area) = self.get_area(aid)
             {
@@ -599,13 +580,17 @@ impl TaskStore {
             }
         }
 
-        Ok(FocusSessionView {
-            session,
-            target_label,
-            target_kind,
-            project_name,
-            area_name,
-        })
+        Ok((
+            FocusSessionView {
+                session,
+                target_label,
+                target_kind,
+                project_name,
+                area_name,
+            },
+            project_id,
+            area_id,
+        ))
     }
 }
 
@@ -613,12 +598,6 @@ fn compute_effective_elapsed(session: &FocusSession, now: DateTime<Utc>) -> u32 
     let end_ref = session.paused_at.unwrap_or(now);
     let wall = (end_ref - session.started_at).num_seconds().max(0) as u32;
     wall.saturating_sub(session.paused_seconds)
-}
-
-fn parse_dt(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
 }
 
 fn row_to_focus_session(row: &Row<'_>) -> rusqlite::Result<FocusSession> {
@@ -631,9 +610,9 @@ fn row_to_focus_session(row: &Row<'_>) -> rusqlite::Result<FocusSession> {
         status: FocusStatus::from_db(&row.get::<_, String>(2)?),
         planned_seconds: planned.map(|v| v as u32),
         elapsed_seconds: row.get::<_, i64>(4)? as u32,
-        started_at: parse_dt(&row.get::<_, String>(5)?),
-        ended_at: ended.as_deref().map(parse_dt),
-        paused_at: paused.as_deref().map(parse_dt),
+        started_at: parse_dt(&row.get::<_, String>(5)?, 5)?,
+        ended_at: parse_opt_dt(ended, 6)?,
+        paused_at: parse_opt_dt(paused, 7)?,
         paused_seconds: row.get::<_, i64>(8).unwrap_or(0).max(0) as u32,
         task_id: row.get(9)?,
         habit_id: row.get(10)?,
@@ -793,5 +772,17 @@ mod tests {
             .unwrap();
         assert_eq!(finished.session.session.elapsed_seconds, 25 * 60);
         assert_eq!(finished.habit_checkin_updated.unwrap().value, 25.0);
+    }
+
+    #[test]
+    fn get_focus_settings_propagates_database_errors() {
+        let store = TaskStore::open_in_memory().unwrap();
+        assert_eq!(store.get_focus_settings().unwrap().work_minutes, 25);
+
+        store.conn.execute("DROP TABLE meta", []).unwrap();
+        assert!(matches!(
+            store.get_focus_settings(),
+            Err(DomainError::Database(_))
+        ));
     }
 }

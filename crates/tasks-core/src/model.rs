@@ -37,15 +37,6 @@ impl Priority {
             _ => Priority::P4,
         }
     }
-
-    pub fn sort_rank(&self) -> i32 {
-        match self {
-            Priority::P1 => 1,
-            Priority::P2 => 2,
-            Priority::P3 => 3,
-            Priority::P4 => 4,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -58,14 +49,6 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TaskStatus::Open => "open",
-            TaskStatus::Completed => "completed",
-            TaskStatus::Canceled => "canceled",
-        }
-    }
-
     pub fn from_db(s: &str) -> Self {
         match s {
             "completed" => TaskStatus::Completed,
@@ -85,14 +68,6 @@ pub enum ProjectStatus {
 }
 
 impl ProjectStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ProjectStatus::Active => "active",
-            ProjectStatus::Completed => "completed",
-            ProjectStatus::Canceled => "canceled",
-        }
-    }
-
     pub fn from_db(s: &str) -> Self {
         match s {
             "completed" => ProjectStatus::Completed,

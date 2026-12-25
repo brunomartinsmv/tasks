@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api, formatDurationHuman, formatTimerClock } from "../api";
 import type {
+  FocusBreakdownItem,
   FocusMode,
   FocusOverview,
   FocusSessionView,
@@ -9,6 +10,48 @@ import type {
   Task,
 } from "../types";
 import { CheckIcon, PauseIcon, PlayIcon, StopIcon } from "./Icons";
+
+const BreakdownCard: React.FC<{
+  title: string;
+  items: FocusBreakdownItem[];
+  barColor: string;
+}> = ({ title, items, barColor }) => {
+  const maxSec = Math.max(1, ...items.map((i) => i.seconds));
+  return (
+    <div
+      className="rounded-lg p-4 border"
+      style={{ backgroundColor: "var(--paper-sheet)", borderColor: "var(--hairline)" }}
+    >
+      <h2 className="text-xs font-semibold mb-3" style={{ color: "var(--ink-secondary)" }}>
+        {title}
+      </h2>
+      <div className="space-y-2.5">
+        {items.map((item) => (
+          <div key={item.id ?? "none"} className="text-xs">
+            <div className="flex justify-between mb-1">
+              <span className="truncate">{item.name}</span>
+              <span className="tabular" style={{ color: "var(--ink-muted)" }}>
+                {formatDurationHuman(item.seconds)}
+              </span>
+            </div>
+            <div
+              className="h-1 rounded-full overflow-hidden"
+              style={{ backgroundColor: "var(--p4-soft)" }}
+            >
+              <div
+                className="h-full rounded-full"
+                style={{
+                  width: `${Math.round((item.seconds / maxSec) * 100)}%`,
+                  backgroundColor: barColor,
+                }}
+              />
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
 
 interface FocusViewProps {
   overview: FocusOverview;
@@ -62,9 +105,35 @@ export const FocusView: React.FC<FocusViewProps> = ({
   const [editingSettings, setEditingSettings] = useState(false);
   const [draftSettings, setDraftSettings] = useState<FocusSettings>(overview.settings);
 
+  const {
+    work_minutes,
+    short_break_minutes,
+    long_break_minutes,
+    cycles_before_long_break,
+  } = overview.settings;
+
   useEffect(() => {
-    setDraftSettings(overview.settings);
-  }, [overview.settings]);
+    if (!editingSettings) {
+      setDraftSettings({
+        work_minutes,
+        short_break_minutes,
+        long_break_minutes,
+        cycles_before_long_break,
+      });
+    }
+  }, [
+    editingSettings,
+    work_minutes,
+    short_break_minutes,
+    long_break_minutes,
+    cycles_before_long_break,
+  ]);
+
+  useEffect(() => {
+    if (openTasks.length <= 15 && targetFilter) {
+      setTargetFilter("");
+    }
+  }, [openTasks.length, targetFilter]);
 
   const isRunning = activeSession !== null;
   const isBreak = !isRunning && breakRemainingSeconds !== null;
@@ -121,8 +190,7 @@ export const FocusView: React.FC<FocusViewProps> = ({
     lastCompletedCycles > 0 &&
     lastCompletedCycles % Math.max(1, overview.settings.cycles_before_long_break) === 0;
 
-  const maxAreaSec = Math.max(1, ...overview.by_area.map((i) => i.seconds));
-  const maxProjSec = Math.max(1, ...overview.by_project.map((i) => i.seconds));
+  const activeTargetFilter = openTasks.length > 15 ? targetFilter.trim().toLowerCase() : "";
 
   return (
     <div className="max-w-[760px] mx-auto">
@@ -281,8 +349,8 @@ export const FocusView: React.FC<FocusViewProps> = ({
                     {openTasks
                       .filter(
                         (t) =>
-                          !targetFilter.trim() ||
-                          t.title.toLowerCase().includes(targetFilter.trim().toLowerCase()) ||
+                          !activeTargetFilter ||
+                          t.title.toLowerCase().includes(activeTargetFilter) ||
                           targetValue === `t:${t.id}`,
                       )
                       .map((t) => (
@@ -465,73 +533,19 @@ export const FocusView: React.FC<FocusViewProps> = ({
       {(overview.by_project.length > 0 || overview.by_area.length > 0) && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
           {overview.by_project.length > 0 && (
-            <div
-              className="rounded-lg p-4 border"
-              style={{ backgroundColor: "var(--paper-sheet)", borderColor: "var(--hairline)" }}
-            >
-              <h2 className="text-xs font-semibold mb-3" style={{ color: "var(--ink-secondary)" }}>
-                Tempo por Projeto (7 dias)
-              </h2>
-              <div className="space-y-2.5">
-                {overview.by_project.map((item) => (
-                  <div key={item.name} className="text-xs">
-                    <div className="flex justify-between mb-1">
-                      <span className="truncate">{item.name}</span>
-                      <span className="tabular" style={{ color: "var(--ink-muted)" }}>
-                        {formatDurationHuman(item.seconds)}
-                      </span>
-                    </div>
-                    <div
-                      className="h-1 rounded-full overflow-hidden"
-                      style={{ backgroundColor: "var(--p4-soft)" }}
-                    >
-                      <div
-                        className="h-full rounded-full"
-                        style={{
-                          width: `${Math.round((item.seconds / maxProjSec) * 100)}%`,
-                          backgroundColor: "var(--accent)",
-                        }}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <BreakdownCard
+              title="Tempo por Projeto (7 dias)"
+              items={overview.by_project}
+              barColor="var(--accent)"
+            />
           )}
 
           {overview.by_area.length > 0 && (
-            <div
-              className="rounded-lg p-4 border"
-              style={{ backgroundColor: "var(--paper-sheet)", borderColor: "var(--hairline)" }}
-            >
-              <h2 className="text-xs font-semibold mb-3" style={{ color: "var(--ink-secondary)" }}>
-                Tempo por Área (7 dias)
-              </h2>
-              <div className="space-y-2.5">
-                {overview.by_area.map((item) => (
-                  <div key={item.name} className="text-xs">
-                    <div className="flex justify-between mb-1">
-                      <span className="truncate">{item.name}</span>
-                      <span className="tabular" style={{ color: "var(--ink-muted)" }}>
-                        {formatDurationHuman(item.seconds)}
-                      </span>
-                    </div>
-                    <div
-                      className="h-1 rounded-full overflow-hidden"
-                      style={{ backgroundColor: "var(--p4-soft)" }}
-                    >
-                      <div
-                        className="h-full rounded-full"
-                        style={{
-                          width: `${Math.round((item.seconds / maxAreaSec) * 100)}%`,
-                          backgroundColor: "var(--ink-secondary)",
-                        }}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <BreakdownCard
+              title="Tempo por Área (7 dias)"
+              items={overview.by_area}
+              barColor="var(--ink-secondary)"
+            />
           )}
         </div>
       )}

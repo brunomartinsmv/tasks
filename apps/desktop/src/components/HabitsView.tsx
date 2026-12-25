@@ -154,8 +154,10 @@ export const HabitsView: React.FC<HabitsViewProps> = ({
   };
 
   const setQuantValue = async (item: HabitWithStats, raw: string) => {
-    const val = Number(raw.replace(",", "."));
-    if (Number.isNaN(val) || val < 0) return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const val = Number(trimmed.replace(",", "."));
+    if (!Number.isFinite(val) || val < 0) return;
     try {
       if (val === 0) {
         await api.clearHabitCheckin(item.habit.id, todayIso);

@@ -353,7 +353,7 @@ impl TaskStore {
                 ],
             )?;
             if !input.tag_names.is_empty() {
-                self.set_project_tags(&id, &input.tag_names)?;
+                self.set_entity_tags("project_tags", "project_id", &id, &input.tag_names)?;
             }
             self.bump_revision()?;
             Ok(())
@@ -385,14 +385,15 @@ impl TaskStore {
 
             let area_changed = input.area_id.is_some();
             let parent_changed = input.parent_project_id.is_some();
-            let next_area = match input.area_id {
-                Some(a) => a,
-                None => existing.area_id.clone(),
-            };
-            let next_parent = match input.parent_project_id {
-                Some(p) => p,
-                None => existing.parent_project_id.clone(),
-            };
+            let mut next_area = input.area_id.unwrap_or(existing.area_id.clone());
+            let mut next_parent = input
+                .parent_project_id
+                .unwrap_or(existing.parent_project_id.clone());
+            if area_changed && next_area.is_some() && !parent_changed {
+                next_parent = None;
+            } else if parent_changed && next_parent.is_some() && !area_changed {
+                next_area = None;
+            }
 
             let (area_id, parent_project_id) = if area_changed || parent_changed {
                 self.validate_project_parent(Some(id), next_area, next_parent)?
@@ -417,7 +418,7 @@ impl TaskStore {
                 ],
             )?;
             if let Some(ref tag_names) = input.tag_names {
-                self.set_project_tags(id, tag_names)?;
+                self.set_entity_tags("project_tags", "project_id", id, tag_names)?;
             }
             self.bump_revision()?;
             Ok(())
@@ -637,9 +638,16 @@ impl TaskStore {
                 .optional()?
                 .ok_or_else(|| DomainError::NotFound(format!("Projeto {id}")))?;
 
-            let (safe_area, safe_parent) = self
-                .validate_project_parent(Some(id), existing_area, existing_parent)
-                .unwrap_or_default();
+            let (safe_area, safe_parent) =
+                match self.validate_project_parent(Some(id), existing_area, existing_parent) {
+                    Ok(pair) => pair,
+                    Err(
+                        DomainError::NotFound(_)
+                        | DomainError::MaxProjectDepthExceeded
+                        | DomainError::InvalidInput(_),
+                    ) => (None, None),
+                    Err(err) => return Err(err),
+                };
 
             let now = Utc::now().to_rfc3339();
             self.conn.execute(
@@ -1165,7 +1173,7 @@ impl TaskStore {
             )?;
 
             if !input.tag_names.is_empty() {
-                self.set_task_tags(&id, &input.tag_names)?;
+                self.set_entity_tags("task_tags", "task_id", &id, &input.tag_names)?;
             }
 
             for (idx, item_title) in input.checklist_titles.iter().enumerate() {
@@ -1205,16 +1213,41 @@ impl TaskStore {
             let priority = input.priority.unwrap_or(existing.priority);
 
             let planned_changed = input.planned_date.is_some();
-            let mut planned_date = match input.planned_date {
-                Some(d) => d,
-                None => existing.planned_date,
-            };
-            let mut time_block = match input.time_block {
-                Some(tb) => tb,
-                None => existing.time_block,
-            };
+            let mut planned_date = input.planned_date.unwrap_or(existing.planned_date);
+            let mut time_block = input.time_block.unwrap_or(existing.time_block);
             if let Some(tb) = time_block {
                 tb.validate().map_err(DomainError::InvalidTimeBlock)?;
+            }
+
+            let project_changed = input.project_id.is_some();
+            let area_changed = input.area_id.is_some();
+            let section_changed = input.section_id.is_some();
+
+            let mut project_id = input.project_id.unwrap_or(existing.project_id);
+            let mut area_id = input.area_id.unwrap_or(existing.area_id);
+            let mut section_id = input.section_id.unwrap_or(existing.section_id);
+
+            if project_changed && project_id.is_some() {
+                area_id = None;
+                if !section_changed
+                    && let Some(ref sid) = section_id
+                {
+                    let sec = match self.get_section(sid) {
+                        Ok(s) => Some(s),
+                        Err(DomainError::NotFound(_)) => None,
+                        Err(err) => return Err(err),
+                    };
+                    if sec.as_ref().map(|s| s.project_id.as_str()) != project_id.as_deref() {
+                        section_id = None;
+                    }
+                }
+            } else if area_changed && area_id.is_some() {
+                project_id = None;
+                section_id = None;
+            }
+
+            if project_id.is_none() {
+                section_id = None;
             }
 
             let mut schedule_state = match input.schedule_state {
@@ -1228,7 +1261,7 @@ impl TaskStore {
                     if planned_changed {
                         if planned_date.is_some() {
                             ScheduleState::Scheduled
-                        } else if existing.project_id.is_some() || existing.area_id.is_some() {
+                        } else if project_id.is_some() || area_id.is_some() {
                             ScheduleState::Anytime
                         } else {
                             ScheduleState::Inbox
@@ -1238,43 +1271,6 @@ impl TaskStore {
                     }
                 }
             };
-
-            let project_changed = input.project_id.is_some();
-            let area_changed = input.area_id.is_some();
-            let section_changed = input.section_id.is_some();
-
-            let mut project_id = match input.project_id {
-                Some(p) => p,
-                None => existing.project_id,
-            };
-            let mut area_id = match input.area_id {
-                Some(a) => a,
-                None => existing.area_id,
-            };
-            let mut section_id = match input.section_id {
-                Some(s) => s,
-                None => existing.section_id,
-            };
-
-            if project_changed && project_id.is_some() {
-                area_id = None;
-                if section_id.is_some()
-                    && !section_changed
-                    && let Some(ref sid) = section_id
-                {
-                    let sec = self.get_section(sid).ok();
-                    if sec.as_ref().map(|s| s.project_id.as_str()) != project_id.as_deref() {
-                        section_id = None;
-                    }
-                }
-            } else if area_changed && area_id.is_some() {
-                project_id = None;
-                section_id = None;
-            }
-
-            if project_id.is_none() {
-                section_id = None;
-            }
 
             if schedule_state == ScheduleState::Inbox && (project_id.is_some() || area_id.is_some()) {
                 schedule_state = ScheduleState::Anytime;
@@ -1289,14 +1285,8 @@ impl TaskStore {
                 self.validate_task_container(&area_id, &project_id, &section_id)?;
             }
 
-            let deadline = match input.deadline {
-                Some(d) => d,
-                None => existing.deadline,
-            };
-            let recurrence = match input.recurrence {
-                Some(r) => r,
-                None => existing.recurrence,
-            };
+            let deadline = input.deadline.unwrap_or(existing.deadline);
+            let recurrence = input.recurrence.unwrap_or(existing.recurrence);
             let recurrence_json = match recurrence {
                 Some(ref r) => Some(serde_json::to_string(r)?),
                 None => None,
@@ -1329,7 +1319,7 @@ impl TaskStore {
             )?;
 
             if let Some(tag_names) = input.tag_names {
-                self.set_task_tags(id, &tag_names)?;
+                self.set_entity_tags("task_tags", "task_id", id, &tag_names)?;
             }
 
             self.bump_revision()?;
@@ -1438,12 +1428,10 @@ impl TaskStore {
                             (task.area_id.clone().or(fallback_area_id), None, None)
                         } else {
                             let valid_section = match &task.section_id {
-                                Some(sid) => self
-                                    .get_section(sid)
-                                    .ok()
-                                    .filter(|s| s.deleted_at.is_none())
-                                    .map(|s| s.id),
-                                None => None,
+                                Some(sid) if self.entity_is_alive("sections", sid)? => {
+                                    Some(sid.clone())
+                                }
+                                _ => None,
                             };
                             (task.area_id.clone(), task.project_id.clone(), valid_section)
                         };
@@ -1556,16 +1544,16 @@ impl TaskStore {
         self.with_immediate_tx(|| {
             let existing = self.get_task(id)?;
             let project_alive = match &existing.project_id {
-                Some(pid) => self.get_project(pid).ok().is_some_and(|p| p.deleted_at.is_none()),
+                Some(pid) => self.entity_is_alive("projects", pid)?,
                 None => true,
             };
             let area_alive = match &existing.area_id {
-                Some(aid) => self.get_area(aid).ok().is_some_and(|a| a.deleted_at.is_none()),
+                Some(aid) => self.entity_is_alive("areas", aid)?,
                 None => true,
             };
             let section_alive = if project_alive {
                 match &existing.section_id {
-                    Some(sid) => self.get_section(sid).ok().is_some_and(|s| s.deleted_at.is_none()),
+                    Some(sid) => self.entity_is_alive("sections", sid)?,
                     None => true,
                 }
             } else {
@@ -1666,28 +1654,22 @@ impl TaskStore {
         })
     }
 
+    fn get_checklist_item(&self, item_id: &str) -> DomainResult<ChecklistItem> {
+        self.conn
+            .query_row(
+                "SELECT id, task_id, title, completed, position
+                 FROM checklist_items WHERE id = ?1 AND deleted_at IS NULL",
+                params![item_id],
+                row_to_checklist_item,
+            )
+            .optional()?
+            .ok_or_else(|| DomainError::NotFound(format!("Item de checklist {item_id}")))
+    }
+
     pub fn toggle_checklist_item(&self, item_id: &str) -> DomainResult<ChecklistItem> {
         let mut result = None;
         self.with_immediate_tx(|| {
-            let item = self
-                .conn
-                .query_row(
-                    "SELECT id, task_id, title, completed, position
-                     FROM checklist_items WHERE id = ?1 AND deleted_at IS NULL",
-                    params![item_id],
-                    |row| {
-                        Ok(ChecklistItem {
-                            id: row.get(0)?,
-                            task_id: row.get(1)?,
-                            title: row.get(2)?,
-                            completed: row.get::<_, i64>(3)? != 0,
-                            position: row.get(4)?,
-                        })
-                    },
-                )
-                .optional()?
-                .ok_or_else(|| DomainError::NotFound(format!("Item de checklist {item_id}")))?;
-
+            let item = self.get_checklist_item(item_id)?;
             let next = !item.completed;
             self.conn.execute(
                 "UPDATE checklist_items SET completed = ?1 WHERE id = ?2",
@@ -1745,23 +1727,7 @@ impl TaskStore {
             self.bump_revision()?;
             Ok(())
         })?;
-        self.conn
-            .query_row(
-                "SELECT id, task_id, title, completed, position
-                 FROM checklist_items WHERE id = ?1 AND deleted_at IS NULL",
-                params![item_id],
-                |row| {
-                    Ok(ChecklistItem {
-                        id: row.get(0)?,
-                        task_id: row.get(1)?,
-                        title: row.get(2)?,
-                        completed: row.get::<_, i64>(3)? != 0,
-                        position: row.get(4)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or_else(|| DomainError::NotFound(format!("Item de checklist {item_id}")))
+        self.get_checklist_item(item_id)
     }
 
     pub fn purge_checklist_item(&self, item_id: &str) -> DomainResult<()> {
@@ -1964,22 +1930,58 @@ impl TaskStore {
         if matching_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut results = Vec::new();
-        for tid in matching_ids {
-            let batch = self.query_tasks(
-                &format!(
-                    "WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER}
-                       AND (
-                         id IN (SELECT task_id FROM task_tags WHERE tag_id = ?1)
-                         OR project_id IN (SELECT project_id FROM project_tags WHERE tag_id = ?1)
-                       )
-                     ORDER BY priority ASC, planned_date ASC, position ASC"
-                ),
-                params![tid],
-            )?;
-            results.extend(batch);
+        let placeholders: String = (1..=matching_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let id_refs: Vec<&dyn rusqlite::ToSql> = matching_ids
+            .iter()
+            .map(|id| id as &dyn rusqlite::ToSql)
+            .collect();
+        self.query_tasks(
+            &format!(
+                "WHERE deleted_at IS NULL AND status = 'open' {ACTIVE_CONTAINER_FILTER}
+                   AND (
+                     id IN (SELECT task_id FROM task_tags WHERE tag_id IN ({placeholders}))
+                     OR project_id IN (SELECT project_id FROM project_tags WHERE tag_id IN ({placeholders}))
+                   )
+                 ORDER BY priority ASC, planned_date ASC, position ASC"
+            ),
+            rusqlite::params_from_iter(id_refs.iter().copied()),
+        )
+    }
+
+    pub fn list_tasks_by_view(
+        &self,
+        view: &str,
+        id: Option<&str>,
+        include_completed: bool,
+        today: NaiveDate,
+    ) -> DomainResult<Vec<Task>> {
+        match view {
+            "inbox" => self.list_inbox(),
+            "upcoming" => self.list_upcoming(today),
+            "anytime" => self.list_anytime(),
+            "open" => self.list_open_tasks(),
+            "someday" => self.list_someday(),
+            "logbook" => self.list_logbook(100),
+            "project" => {
+                let pid = id.ok_or_else(|| DomainError::InvalidInput("project_id ausente".into()))?;
+                self.list_by_project(pid, include_completed)
+            }
+            "area" => {
+                let aid = id.ok_or_else(|| DomainError::InvalidInput("area_id ausente".into()))?;
+                self.list_by_area(aid)
+            }
+            "tag" => {
+                let tag = id.ok_or_else(|| DomainError::InvalidInput("tag ausente".into()))?;
+                self.list_by_tag(tag)
+            }
+            "search" => self.search_tasks(id.unwrap_or_default()),
+            other => Err(DomainError::InvalidInput(format!(
+                "Visão desconhecida: {other}"
+            ))),
         }
-        Ok(results)
     }
 
     /// Applies Unicode case-insensitive search without truncating the table before filtering.
@@ -2071,15 +2073,7 @@ impl TaskStore {
              FROM checklist_items WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC",
         )?;
         let checklist_items = stmt_cl
-            .query_map([], |row| {
-                Ok(ChecklistItem {
-                    id: row.get(0)?,
-                    task_id: row.get(1)?,
-                    title: row.get(2)?,
-                    completed: row.get::<_, i64>(3)? != 0,
-                    position: row.get(4)?,
-                })
-            })?
+            .query_map([], row_to_checklist_item)?
             .collect::<Result<Vec<_>, _>>()?;
 
         let habits = self.list_deleted_habits()?;
@@ -2145,43 +2139,16 @@ impl TaskStore {
             [],
             |r| r.get(0),
         )?;
-        let trash_tasks: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let trash_projects: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM projects WHERE deleted_at IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let trash_areas: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM areas WHERE deleted_at IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let trash_sections: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM sections WHERE deleted_at IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let trash_checklist: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM checklist_items WHERE deleted_at IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let trash_habits: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM habits WHERE deleted_at IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let trash_checkins: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM habit_checkins WHERE deleted_at IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let trash_countdowns: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM countdowns WHERE deleted_at IS NOT NULL",
+        let trash: i64 = self.conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM tasks WHERE deleted_at IS NOT NULL) +
+                (SELECT COUNT(*) FROM projects WHERE deleted_at IS NOT NULL) +
+                (SELECT COUNT(*) FROM areas WHERE deleted_at IS NOT NULL) +
+                (SELECT COUNT(*) FROM sections WHERE deleted_at IS NOT NULL) +
+                (SELECT COUNT(*) FROM checklist_items WHERE deleted_at IS NOT NULL) +
+                (SELECT COUNT(*) FROM habits WHERE deleted_at IS NOT NULL) +
+                (SELECT COUNT(*) FROM habit_checkins WHERE deleted_at IS NOT NULL) +
+                (SELECT COUNT(*) FROM countdowns WHERE deleted_at IS NOT NULL)",
             [],
             |r| r.get(0),
         )?;
@@ -2212,14 +2179,7 @@ impl TaskStore {
             habits_due_today,
             countdowns: countdowns_count as usize,
             active_focus,
-            trash: (trash_tasks
-                + trash_projects
-                + trash_areas
-                + trash_sections
-                + trash_checklist
-                + trash_habits
-                + trash_checkins
-                + trash_countdowns) as usize,
+            trash: trash as usize,
         })
     }
 
@@ -2447,42 +2407,58 @@ impl TaskStore {
         Ok(())
     }
 
-    fn set_project_tags(&self, project_id: &str, tag_names: &[String]) -> DomainResult<()> {
+    pub(crate) fn entity_is_alive(&self, table: &str, id: &str) -> DomainResult<bool> {
+        let sql = format!("SELECT deleted_at FROM {table} WHERE id = ?1");
+        let row: Option<Option<String>> = self
+            .conn
+            .query_row(&sql, params![id], |r| r.get(0))
+            .optional()?;
+        Ok(matches!(row, Some(None)))
+    }
+
+    fn set_entity_tags(
+        &self,
+        table: &str,
+        fk_col: &str,
+        entity_id: &str,
+        tag_names: &[String],
+    ) -> DomainResult<()> {
         self.conn.execute(
-            "DELETE FROM project_tags WHERE project_id = ?1",
-            params![project_id],
+            &format!("DELETE FROM {table} WHERE {fk_col} = ?1"),
+            params![entity_id],
         )?;
+        let insert_sql =
+            format!("INSERT OR IGNORE INTO {table} ({fk_col}, tag_id) VALUES (?1, ?2)");
         for name in tag_names {
             let trimmed = name.trim().trim_start_matches('@');
             if trimmed.is_empty() {
                 continue;
             }
             let tag = self.ensure_tag(trimmed)?;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO project_tags (project_id, tag_id) VALUES (?1, ?2)",
-                params![project_id, tag.id],
-            )?;
+            self.conn.execute(&insert_sql, params![entity_id, tag.id])?;
         }
         Ok(())
     }
 
-    fn hydrate_projects(&self, projects: &mut [Project]) -> DomainResult<()> {
-        if projects.is_empty() {
-            return Ok(());
-        }
-        let mut tags_by_project: HashMap<String, Vec<Tag>> = HashMap::new();
-        for chunk in projects.chunks(500) {
+    fn load_tags_by_entity(
+        &self,
+        table: &str,
+        fk_col: &str,
+        ids: &[&str],
+    ) -> DomainResult<HashMap<String, Vec<Tag>>> {
+        let mut map: HashMap<String, Vec<Tag>> = HashMap::new();
+        for chunk in ids.chunks(500) {
             let placeholders: String = (1..=chunk.len())
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
             let id_refs: Vec<&dyn rusqlite::ToSql> =
-                chunk.iter().map(|p| &p.id as &dyn rusqlite::ToSql).collect();
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
             let sql = format!(
-                "SELECT pt.project_id, t.id, t.name, t.color
-                 FROM project_tags pt
-                 JOIN tags t ON t.id = pt.tag_id
-                 WHERE pt.project_id IN ({placeholders})
+                "SELECT jt.{fk_col}, t.id, t.name, t.color
+                 FROM {table} jt
+                 JOIN tags t ON t.id = jt.tag_id
+                 WHERE jt.{fk_col} IN ({placeholders})
                  ORDER BY t.name COLLATE NOCASE ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -2498,31 +2474,23 @@ impl TaskStore {
                     ))
                 })?;
             for row in rows {
-                let (pid, tag) = row?;
-                tags_by_project.entry(pid).or_default().push(tag);
+                let (eid, tag) = row?;
+                map.entry(eid).or_default().push(tag);
             }
         }
+        Ok(map)
+    }
+
+    fn hydrate_projects(&self, projects: &mut [Project]) -> DomainResult<()> {
+        if projects.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+        let mut tags_by_project = self.load_tags_by_entity("project_tags", "project_id", &ids)?;
         for proj in projects {
             if let Some(t) = tags_by_project.remove(&proj.id) {
                 proj.tags = t;
             }
-        }
-        Ok(())
-    }
-
-    fn set_task_tags(&self, task_id: &str, tag_names: &[String]) -> DomainResult<()> {
-        self.conn
-            .execute("DELETE FROM task_tags WHERE task_id = ?1", params![task_id])?;
-        for name in tag_names {
-            let trimmed = name.trim().trim_start_matches('@');
-            if trimmed.is_empty() {
-                continue;
-            }
-            let tag = self.ensure_tag(trimmed)?;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO task_tags (task_id, tag_id) VALUES (?1, ?2)",
-                params![task_id, tag.id],
-            )?;
         }
         Ok(())
     }
@@ -2553,69 +2521,42 @@ impl TaskStore {
             return Ok(());
         }
 
-        let mut tags_by_task: HashMap<String, Vec<Tag>> = HashMap::new();
+        let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        let mut tags_by_task = self.load_tags_by_entity("task_tags", "task_id", &ids)?;
         let mut cl_by_task: HashMap<String, Vec<ChecklistItem>> = HashMap::new();
 
-        for chunk in tasks.chunks(500) {
+        for chunk in ids.chunks(500) {
             let placeholders: String = (1..=chunk.len())
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
             let id_refs: Vec<&dyn rusqlite::ToSql> =
-                chunk.iter().map(|t| &t.id as &dyn rusqlite::ToSql).collect();
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
 
-            {
-                let sql = format!(
-                    "SELECT tt.task_id, t.id, t.name, t.color
-                     FROM task_tags tt
-                     JOIN tags t ON t.id = tt.tag_id
-                     WHERE tt.task_id IN ({placeholders})
-                     ORDER BY t.name COLLATE NOCASE ASC"
-                );
-                let mut stmt = self.conn.prepare(&sql)?;
-                let rows =
-                    stmt.query_map(rusqlite::params_from_iter(id_refs.iter().copied()), |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            Tag {
-                                id: row.get(1)?,
-                                name: row.get(2)?,
-                                color: row.get(3)?,
-                            },
-                        ))
-                    })?;
-                for row in rows {
-                    let (tid, tag) = row?;
-                    tags_by_task.entry(tid).or_default().push(tag);
-                }
-            }
-
-            {
-                let sql = format!(
-                    "SELECT task_id, id, title, completed, position
-                     FROM checklist_items
-                     WHERE deleted_at IS NULL AND task_id IN ({placeholders})
-                     ORDER BY position ASC"
-                );
-                let mut stmt = self.conn.prepare(&sql)?;
-                let rows =
-                    stmt.query_map(rusqlite::params_from_iter(id_refs.iter().copied()), |row| {
-                        let task_id: String = row.get(0)?;
-                        Ok((
-                            task_id.clone(),
-                            ChecklistItem {
-                                id: row.get(1)?,
-                                task_id,
-                                title: row.get(2)?,
-                                completed: row.get::<_, i64>(3)? != 0,
-                                position: row.get(4)?,
-                            },
-                        ))
-                    })?;
-                for row in rows {
-                    let (tid, item) = row?;
-                    cl_by_task.entry(tid).or_default().push(item);
-                }
+            let sql = format!(
+                "SELECT task_id, id, title, completed, position
+                 FROM checklist_items
+                 WHERE deleted_at IS NULL AND task_id IN ({placeholders})
+                 ORDER BY position ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(id_refs.iter().copied()), |row| {
+                    let task_id: String = row.get(0)?;
+                    Ok((
+                        task_id.clone(),
+                        ChecklistItem {
+                            id: row.get(1)?,
+                            task_id,
+                            title: row.get(2)?,
+                            completed: row.get::<_, i64>(3)? != 0,
+                            position: row.get(4)?,
+                        },
+                    ))
+                })?;
+            for row in rows {
+                let (tid, item) = row?;
+                cl_by_task.entry(tid).or_default().push(item);
             }
         }
 
@@ -2637,18 +2578,39 @@ impl TaskStore {
     }
 }
 
-fn parse_dt(s: &str) -> DateTime<Utc> {
+pub(crate) fn parse_dt(s: &str, col: usize) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| DateTime::UNIX_EPOCH)
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
+        })
 }
 
-fn parse_opt_dt(s: Option<String>) -> Option<DateTime<Utc>> {
-    s.as_deref().map(parse_dt)
+pub(crate) fn parse_opt_dt(
+    s: Option<String>,
+    col: usize,
+) -> rusqlite::Result<Option<DateTime<Utc>>> {
+    s.as_deref().map(|v| parse_dt(v, col)).transpose()
+}
+
+pub(crate) fn parse_date_col(s: &str, col: usize) -> rusqlite::Result<NaiveDate> {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
+    })
 }
 
 fn parse_opt_date(s: Option<String>) -> Option<NaiveDate> {
     s.and_then(|v| NaiveDate::parse_from_str(&v, "%Y-%m-%d").ok())
+}
+
+fn row_to_checklist_item(row: &Row<'_>) -> rusqlite::Result<ChecklistItem> {
+    Ok(ChecklistItem {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        title: row.get(2)?,
+        completed: row.get::<_, i64>(3)? != 0,
+        position: row.get(4)?,
+    })
 }
 
 fn row_to_area(row: &Row<'_>) -> rusqlite::Result<Area> {
@@ -2656,9 +2618,9 @@ fn row_to_area(row: &Row<'_>) -> rusqlite::Result<Area> {
         id: row.get(0)?,
         name: row.get(1)?,
         position: row.get(2)?,
-        created_at: parse_dt(&row.get::<_, String>(3)?),
-        updated_at: parse_dt(&row.get::<_, String>(4)?),
-        deleted_at: parse_opt_dt(row.get(5)?),
+        created_at: parse_dt(&row.get::<_, String>(3)?, 3)?,
+        updated_at: parse_dt(&row.get::<_, String>(4)?, 4)?,
+        deleted_at: parse_opt_dt(row.get(5)?, 5)?,
     })
 }
 
@@ -2676,10 +2638,10 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Project> {
         position: row.get(8)?,
         progress_done: 0,
         progress_total: 0,
-        created_at: parse_dt(&row.get::<_, String>(9)?),
-        updated_at: parse_dt(&row.get::<_, String>(10)?),
-        completed_at: parse_opt_dt(row.get(11)?),
-        deleted_at: parse_opt_dt(row.get(12)?),
+        created_at: parse_dt(&row.get::<_, String>(9)?, 9)?,
+        updated_at: parse_dt(&row.get::<_, String>(10)?, 10)?,
+        completed_at: parse_opt_dt(row.get(11)?, 11)?,
+        deleted_at: parse_opt_dt(row.get(12)?, 12)?,
     })
 }
 
@@ -2689,9 +2651,9 @@ fn row_to_section(row: &Row<'_>) -> rusqlite::Result<Section> {
         project_id: row.get(1)?,
         name: row.get(2)?,
         position: row.get(3)?,
-        created_at: parse_dt(&row.get::<_, String>(4)?),
-        updated_at: parse_dt(&row.get::<_, String>(5)?),
-        deleted_at: parse_opt_dt(row.get(6)?),
+        created_at: parse_dt(&row.get::<_, String>(4)?, 4)?,
+        updated_at: parse_dt(&row.get::<_, String>(5)?, 5)?,
+        deleted_at: parse_opt_dt(row.get(6)?, 6)?,
     })
 }
 
@@ -2727,10 +2689,10 @@ fn row_to_task_base(row: &Row<'_>) -> rusqlite::Result<Task> {
         position: row.get(14)?,
         tags: Vec::new(),
         checklist: Vec::new(),
-        created_at: parse_dt(&row.get::<_, String>(15)?),
-        updated_at: parse_dt(&row.get::<_, String>(16)?),
-        completed_at: parse_opt_dt(row.get(17)?),
-        deleted_at: parse_opt_dt(row.get(18)?),
+        created_at: parse_dt(&row.get::<_, String>(15)?, 15)?,
+        updated_at: parse_dt(&row.get::<_, String>(16)?, 16)?,
+        completed_at: parse_opt_dt(row.get(17)?, 17)?,
+        deleted_at: parse_opt_dt(row.get(18)?, 18)?,
     })
 }
 
@@ -3547,5 +3509,121 @@ mod tests {
         assert_eq!(store.get_task(&rec2.id).unwrap().status, TaskStatus::Open);
         assert!(store.get_task(&spawned.id).unwrap().deleted_at.is_none());
         assert_eq!(store.get_task(&spawned.id).unwrap().status, TaskStatus::Open);
+    }
+
+    #[test]
+    fn update_project_moves_subproject_into_area_and_validates_area() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let area = store.create_area("Trabalho").unwrap();
+        let parent = store
+            .create_project(CreateProjectInput {
+                name: "Pai".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let child = store
+            .create_project(CreateProjectInput {
+                name: "Filho".into(),
+                parent_project_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Missing area_id must be rejected instead of silently ignored.
+        let missing = store.update_project(
+            &child.id,
+            UpdateProjectInput {
+                area_id: Some(Some("area-inexistente".into())),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(missing, Err(DomainError::NotFound(_))));
+
+        // Setting area_id without explicitly passing parent_project_id: Some(None) reparents cleanly.
+        let moved = store
+            .update_project(
+                &child.id,
+                UpdateProjectInput {
+                    area_id: Some(Some(area.id.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(moved.area_id.as_deref(), Some(area.id.as_str()));
+        assert_eq!(moved.parent_project_id, None);
+    }
+
+    #[test]
+    fn update_task_unscheduling_and_detaching_routes_to_inbox() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let proj = store
+            .create_project(CreateProjectInput {
+                name: "Projeto".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let task = store
+            .create_task(CreateTaskInput {
+                title: "Planejada no projeto".into(),
+                schedule_state: Some(ScheduleState::Scheduled),
+                planned_date: Some(today),
+                project_id: Some(proj.id),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let updated = store
+            .update_task(
+                &task.id,
+                UpdateTaskInput {
+                    planned_date: Some(None),
+                    project_id: Some(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.project_id, None);
+        assert_eq!(updated.area_id, None);
+        assert_eq!(updated.planned_date, None);
+        assert_eq!(updated.schedule_state, ScheduleState::Inbox);
+    }
+
+    #[test]
+    fn list_by_tag_deduplicates_and_sorts_unicode_case_equivalent_tags() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let t_low = store
+            .create_task(CreateTaskInput {
+                title: "Baixa".into(),
+                priority: Priority::P4,
+                ..Default::default()
+            })
+            .unwrap();
+        let t_high = store
+            .create_task(CreateTaskInput {
+                title: "Alta".into(),
+                priority: Priority::P1,
+                ..Default::default()
+            })
+            .unwrap();
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO tags (id, name) VALUES ('tag-upper', 'Ética'), ('tag-lower', 'ética')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO task_tags (task_id, tag_id) VALUES (?1, 'tag-upper'), (?1, 'tag-lower'), (?2, 'tag-lower')",
+                params![t_low.id, t_high.id],
+            )
+            .unwrap();
+
+        let listed = store.list_by_tag("ética").unwrap();
+        let ids: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec![t_high.id.as_str(), t_low.id.as_str()]);
     }
 }

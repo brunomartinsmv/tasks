@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
+use chrono::{Datelike, Duration, Local, NaiveDate, Utc};
 use rusqlite::{OptionalExtension, Row, params};
 use uuid::Uuid;
 
@@ -9,7 +9,7 @@ use crate::model::{
     CheckinHabitInput, CheckinStatus, CreateHabitInput, Habit, HabitCheckin, HabitDayState,
     HabitFrequency, HabitGoal, HabitWithStats, UpdateHabitInput,
 };
-use crate::store::TaskStore;
+use crate::store::{TaskStore, parse_date_col, parse_dt, parse_opt_dt};
 
 impl TaskStore {
     pub fn create_habit(&self, input: CreateHabitInput) -> DomainResult<Habit> {
@@ -132,23 +132,20 @@ impl TaskStore {
             let existing = self.get_habit(id)?;
             // If parent area is in trash, clear area_id so restored habit is visible
             let area_alive = match &existing.area_id {
-                Some(aid) => self.get_area(aid).ok().is_some_and(|a| a.deleted_at.is_none()),
+                Some(aid) => self.entity_is_alive("areas", aid)?,
                 None => true,
             };
             let now = Utc::now().to_rfc3339();
-            let changed = if area_alive {
+            if area_alive {
                 self.conn.execute(
                     "UPDATE habits SET deleted_at = NULL, deleted_batch_id = NULL, updated_at = ?1 WHERE id = ?2",
                     params![now, id],
-                )?
+                )?;
             } else {
                 self.conn.execute(
                     "UPDATE habits SET deleted_at = NULL, deleted_batch_id = NULL, area_id = NULL, updated_at = ?1 WHERE id = ?2",
                     params![now, id],
-                )?
-            };
-            if changed == 0 {
-                return Err(DomainError::NotFound(format!("Hábito {id}")));
+                )?;
             }
             self.bump_revision()?;
             Ok(())
@@ -739,17 +736,15 @@ fn compute_weekly_streaks(
     (current, best)
 }
 
-fn parse_dt(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
-}
-
 fn row_to_habit(row: &Row<'_>) -> rusqlite::Result<Habit> {
     let freq_json: String = row.get(4)?;
     let goal_json: String = row.get(5)?;
-    let frequency: HabitFrequency = serde_json::from_str(&freq_json).unwrap_or_default();
-    let goal: HabitGoal = serde_json::from_str(&goal_json).unwrap_or_default();
+    let frequency: HabitFrequency = serde_json::from_str(&freq_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let goal: HabitGoal = serde_json::from_str(&goal_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     let deleted_at: Option<String> = row.get(10)?;
 
     Ok(Habit {
@@ -761,16 +756,15 @@ fn row_to_habit(row: &Row<'_>) -> rusqlite::Result<Habit> {
         goal,
         archived: row.get::<_, i64>(6)? != 0,
         position: row.get(7)?,
-        created_at: parse_dt(&row.get::<_, String>(8)?),
-        updated_at: parse_dt(&row.get::<_, String>(9)?),
-        deleted_at: deleted_at.as_deref().map(parse_dt),
+        created_at: parse_dt(&row.get::<_, String>(8)?, 8)?,
+        updated_at: parse_dt(&row.get::<_, String>(9)?, 9)?,
+        deleted_at: parse_opt_dt(deleted_at, 10)?,
     })
 }
 
 fn row_to_checkin(row: &Row<'_>) -> rusqlite::Result<HabitCheckin> {
     let date_str: String = row.get(2)?;
-    let date = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
-        .unwrap_or_else(|_| Utc::now().date_naive());
+    let date = parse_date_col(&date_str, 2)?;
     Ok(HabitCheckin {
         id: row.get(0)?,
         habit_id: row.get(1)?,
@@ -778,7 +772,7 @@ fn row_to_checkin(row: &Row<'_>) -> rusqlite::Result<HabitCheckin> {
         status: CheckinStatus::from_db(&row.get::<_, String>(3)?),
         value: row.get(4)?,
         notes: row.get(5)?,
-        updated_at: parse_dt(&row.get::<_, String>(6)?),
+        updated_at: parse_dt(&row.get::<_, String>(6)?, 6)?,
     })
 }
 
@@ -959,5 +953,61 @@ mod tests {
         assert_eq!(second.id, first.id);
         let fetched = store.get_habit_checkin(&h.id, today).unwrap().unwrap();
         assert_eq!(fetched.id, second.id);
+    }
+
+    #[test]
+    fn corrupt_habit_json_and_checkin_date_return_database_error() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let h = store
+            .create_habit(CreateHabitInput {
+                name: "Leitura".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ck = store
+            .checkin_habit(
+                CheckinHabitInput {
+                    habit_id: h.id.clone(),
+                    date: Some(today),
+                    status: Some(CheckinStatus::Done),
+                    value: None,
+                    delta: None,
+                    notes: None,
+                },
+                today,
+            )
+            .unwrap();
+
+        store
+            .conn
+            .execute(
+                "UPDATE habit_checkins SET date = 'bad-date' WHERE id = ?1",
+                [&ck.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.list_habits_with_stats(today, false),
+            Err(DomainError::Database(_))
+        ));
+
+        store
+            .conn
+            .execute(
+                "UPDATE habit_checkins SET date = ?1 WHERE id = ?2",
+                params![today.format("%Y-%m-%d").to_string(), &ck.id],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE habits SET frequency_json = '{corrupt' WHERE id = ?1",
+                [&h.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.get_habit(&h.id),
+            Err(DomainError::Database(_))
+        ));
     }
 }
