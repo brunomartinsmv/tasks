@@ -7,9 +7,8 @@ use chrono::{Local, NaiveDate};
 use serde_json::{Value, json};
 use tasks_core::{
     CheckinHabitInput, CreateCountdownInput, CreateHabitInput, CreateProjectInput,
-    CreateTaskInput, FinishFocusInput, FocusSettings, LogFocusInput, Priority, ScheduleState,
-    StartFocusInput, TaskStore, TimeBlock, UpdateCountdownInput, UpdateHabitInput,
-    UpdateProjectInput, UpdateTaskInput,
+    CreateTaskInput, FinishFocusInput, FocusSettings, LogFocusInput, StartFocusInput, TaskStore,
+    UpdateCountdownInput, UpdateHabitInput, UpdateProjectInput, UpdateTaskInput,
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
@@ -233,6 +232,12 @@ fn parse_optional_date(args: &Value, key: &str) -> Result<Option<NaiveDate>, Str
     }
 }
 
+fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Campo obrigatório ausente: {key}"))
+}
+
 fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, String> {
     // Real local date is ALWAYS the authority for validation (e.g., rejecting future habit check-ins).
     let real_today = today_local();
@@ -296,40 +301,23 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "view": view, "tasks": tasks }))
         }
         "quick_add_task" => {
-            let input = args
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: text".to_string())?;
+            let input = require_str(args, "text")?;
             let create_missing = args
                 .get("create_missing_projects")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let parsed = tasks_nlp::parse(input, real_today, &[]);
-            let title = if parsed.clean_title.trim().is_empty() {
-                input.trim().to_string()
-            } else {
-                parsed.clean_title.clone()
-            };
-
-            let task = store
-                .quick_add_resolved(
-                    title,
-                    parsed.priority.unwrap_or(Priority::P4),
-                    None,
-                    parsed.planned_date,
-                    parsed.time_block,
-                    parsed.deadline,
-                    parsed.recurrence.clone(),
-                    parsed.project_path.as_deref(),
-                    parsed.section_name.as_deref(),
-                    create_missing,
-                    None,
-                    None,
-                    None,
-                    parsed.tags.clone(),
-                )
-                .map_err(|e| e.to_string())?;
+            let parsed = tasks_nlp::parse(input, real_today);
+            let task = tasks_nlp::quick_add_parsed(
+                store,
+                input,
+                &parsed,
+                tasks_nlp::QuickAddDefaults {
+                    create_missing_projects: create_missing,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
 
             Ok(json!({ "task": task, "parsed": parsed }))
         }
@@ -340,10 +328,7 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "task": task }))
         }
         "update_task" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let mut body = args.clone();
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("id");
@@ -354,52 +339,33 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "task": task }))
         }
         "complete_task" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
-            let res = store
-                .complete_task(id, real_today)
-                .map_err(|e| e.to_string())?;
+            let id = require_str(args, "id")?;
+            let d = query_date()?;
+            let res = store.complete_task(id, d).map_err(|e| e.to_string())?;
             Ok(json!(res))
         }
         "reopen_task" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let task = store.reopen_task(id).map_err(|e| e.to_string())?;
             Ok(json!({ "task": task }))
         }
         "cancel_task" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let task = store.cancel_task(id).map_err(|e| e.to_string())?;
             Ok(json!({ "task": task }))
         }
         "soft_delete_task" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             store.soft_delete_task(id).map_err(|e| e.to_string())?;
             Ok(json!({ "moved_to_trash": true, "task_id": id }))
         }
         "restore_task" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let task = store.restore_task(id).map_err(|e| e.to_string())?;
             Ok(json!({ "task": task }))
         }
         "manage_checklist" => {
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: action".to_string())?;
+            let action = require_str(args, "action")?;
             match action {
                 "add" => {
                     let task_id = args
@@ -446,42 +412,24 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!(structure))
         }
         "rename_area" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: name".to_string())?;
+            let id = require_str(args, "id")?;
+            let name = require_str(args, "name")?;
             let area = store.rename_area(id, name).map_err(|e| e.to_string())?;
             Ok(json!({ "area": area }))
         }
         "rename_section" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: name".to_string())?;
+            let id = require_str(args, "id")?;
+            let name = require_str(args, "name")?;
             let section = store.rename_section(id, name).map_err(|e| e.to_string())?;
             Ok(json!({ "section": section }))
         }
         "reopen_project" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let project = store.reopen_project(id).map_err(|e| e.to_string())?;
             Ok(json!({ "project": project }))
         }
         "create_area" => {
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: name".to_string())?;
+            let name = require_str(args, "name")?;
             let area = store.create_area(name).map_err(|e| e.to_string())?;
             Ok(json!({ "area": area }))
         }
@@ -492,10 +440,7 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "project": project }))
         }
         "update_project" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let mut body = args.clone();
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("id");
@@ -506,88 +451,55 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "project": project }))
         }
         "soft_delete_project" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             store.soft_delete_project(id).map_err(|e| e.to_string())?;
             Ok(json!({ "moved_to_trash": true, "project_id": id }))
         }
         "restore_project" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let project = store.restore_project(id).map_err(|e| e.to_string())?;
             Ok(json!({ "project": project }))
         }
         "soft_delete_area" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             store.soft_delete_area(id).map_err(|e| e.to_string())?;
             Ok(json!({ "moved_to_trash": true, "area_id": id }))
         }
         "restore_area" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let area = store.restore_area(id).map_err(|e| e.to_string())?;
             Ok(json!({ "area": area }))
         }
         "create_section" => {
-            let project_id = args
-                .get("project_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: project_id".to_string())?;
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: name".to_string())?;
+            let project_id = require_str(args, "project_id")?;
+            let name = require_str(args, "name")?;
             let section = store
                 .create_section(project_id, name)
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "section": section }))
         }
         "soft_delete_section" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             store.soft_delete_section(id).map_err(|e| e.to_string())?;
             Ok(json!({ "moved_to_trash": true, "section_id": id }))
         }
         "restore_section" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let section = store.restore_section(id).map_err(|e| e.to_string())?;
             Ok(json!({ "section": section }))
         }
         "restore_checklist_item" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let item = store.restore_checklist_item(id).map_err(|e| e.to_string())?;
             Ok(json!({ "item": item }))
         }
         "restore_habit_checkin" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let checkin = store.restore_habit_checkin(id).map_err(|e| e.to_string())?;
             Ok(json!({ "checkin": checkin }))
         }
         "complete_project" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let complete_children = args
                 .get("complete_children")
                 .and_then(Value::as_bool)
@@ -620,10 +532,7 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "habit": habit }))
         }
         "update_habit" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let mut body = args.clone();
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("id");
@@ -643,10 +552,7 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "checkin": checkin }))
         }
         "clear_habit_checkin" => {
-            let habit_id = args
-                .get("habit_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: habit_id".to_string())?;
+            let habit_id = require_str(args, "habit_id")?;
             let target_date = parse_optional_date(args, "date")?.unwrap_or(real_today);
             store
                 .clear_habit_checkin(habit_id, target_date)
@@ -654,18 +560,12 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "cleared": true, "habit_id": habit_id, "date": target_date }))
         }
         "soft_delete_habit" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             store.soft_delete_habit(id).map_err(|e| e.to_string())?;
             Ok(json!({ "moved_to_trash": true, "habit_id": id }))
         }
         "restore_habit" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let habit = store.restore_habit(id).map_err(|e| e.to_string())?;
             Ok(json!({ "habit": habit }))
         }
@@ -692,18 +592,12 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "session": session }))
         }
         "pause_focus_session" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let session = store.pause_focus_session(id).map_err(|e| e.to_string())?;
             Ok(json!({ "session": session }))
         }
         "resume_focus_session" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let session = store.resume_focus_session(id).map_err(|e| e.to_string())?;
             Ok(json!({ "session": session }))
         }
@@ -738,10 +632,7 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "countdown": countdown }))
         }
         "update_countdown" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let mut body = args.clone();
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("id");
@@ -754,18 +645,12 @@ fn dispatch_tool(store: &TaskStore, name: &str, args: &Value) -> Result<Value, S
             Ok(json!({ "countdown": countdown }))
         }
         "soft_delete_countdown" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             store.soft_delete_countdown(id).map_err(|e| e.to_string())?;
             Ok(json!({ "moved_to_trash": true, "countdown_id": id }))
         }
         "restore_countdown" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Campo obrigatório ausente: id".to_string())?;
+            let id = require_str(args, "id")?;
             let countdown = store
                 .restore_countdown(id, real_today)
                 .map_err(|e| e.to_string())?;
@@ -929,7 +814,6 @@ fn is_known_tool(name: &str) -> bool {
 }
 
 fn tool_definitions() -> Value {
-    let _ = (ScheduleState::Inbox, TimeBlock { start_minute: 0, duration_minutes: 30 });
     json!([
         {
             "name": "get_today",
@@ -1785,5 +1669,37 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         );
         assert!(notif.is_none());
+    }
+
+    #[test]
+    fn mcp_complete_task_honors_and_validates_date_argument() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let created = dispatch_tool(
+            &store,
+            "create_task",
+            &json!({
+                "title": "Revisão periódica",
+                "planned_date": "2026-12-01",
+                "recurrence": { "kind": "after_completion_days", "days": 5 }
+            }),
+        )
+        .unwrap();
+        let task_id = created["task"]["id"].as_str().unwrap();
+
+        let bad = dispatch_tool(
+            &store,
+            "complete_task",
+            &json!({ "id": task_id, "date": "not-a-date" }),
+        )
+        .unwrap_err();
+        assert!(bad.contains("Data inválida"));
+
+        let res = dispatch_tool(
+            &store,
+            "complete_task",
+            &json!({ "id": task_id, "date": "2026-12-01" }),
+        )
+        .unwrap();
+        assert_eq!(res["next_occurrence"]["planned_date"], "2026-12-06");
     }
 }

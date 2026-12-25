@@ -10,7 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 chrono.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tasks-core.workspace = true
 tasks-nlp.workspace = true

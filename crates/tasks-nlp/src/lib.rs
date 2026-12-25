@@ -1,6 +1,9 @@
 use chrono::{Datelike, Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
-use tasks_core::{Priority, RecurrenceRule, TimeBlock, recurrence::clamped_month_date};
+use tasks_core::{
+    DomainResult, Priority, RecurrenceRule, ScheduleState, Task, TaskStore, TimeBlock,
+    recurrence::clamped_month_date,
+};
 
 const MAX_RELATIVE_DAYS: i64 = 3650;
 const MAX_INTERVAL_WEEKS: u16 = 520;
@@ -46,6 +49,58 @@ pub struct ParsedInput {
     pub spans: Vec<TokenSpan>,
 }
 
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickAddDefaults {
+    #[serde(default)]
+    pub create_missing_projects: bool,
+    pub default_schedule_state: Option<ScheduleState>,
+    pub default_planned_date: Option<NaiveDate>,
+    pub default_project_id: Option<String>,
+    pub default_area_id: Option<String>,
+    pub default_section_id: Option<String>,
+    pub default_priority: Option<Priority>,
+}
+
+pub fn quick_add_parsed(
+    store: &TaskStore,
+    raw_text: &str,
+    parsed: &ParsedInput,
+    defaults: QuickAddDefaults,
+) -> DomainResult<Task> {
+    let title = if parsed.clean_title.trim().is_empty() {
+        raw_text.trim().to_string()
+    } else {
+        parsed.clean_title.clone()
+    };
+    let planned_date = parsed.planned_date.or(defaults.default_planned_date);
+    let schedule_state = if planned_date.is_some() {
+        Some(ScheduleState::Scheduled)
+    } else {
+        defaults.default_schedule_state
+    };
+
+    store.quick_add_resolved(
+        title,
+        parsed
+            .priority
+            .or(defaults.default_priority)
+            .unwrap_or(Priority::P4),
+        schedule_state,
+        planned_date,
+        parsed.time_block,
+        parsed.deadline,
+        parsed.recurrence.clone(),
+        parsed.project_path.as_deref(),
+        parsed.section_name.as_deref(),
+        defaults.create_missing_projects,
+        defaults.default_project_id,
+        defaults.default_area_id,
+        defaults.default_section_id,
+        parsed.tags.clone(),
+    )
+}
+
 #[derive(Debug, Clone)]
 struct Word<'a> {
     start: usize,
@@ -53,14 +108,13 @@ struct Word<'a> {
     text: &'a str,
 }
 
-pub fn parse(input: &str, today: NaiveDate, ignored_starts: &[usize]) -> ParsedInput {
-    parse_with_ignored_raws(input, today, ignored_starts, &[])
+pub fn parse(input: &str, today: NaiveDate) -> ParsedInput {
+    parse_with_ignored_raws(input, today, &[])
 }
 
 pub fn parse_with_ignored_raws(
     input: &str,
     today: NaiveDate,
-    ignored_starts: &[usize],
     ignored_raws: &[String],
 ) -> ParsedInput {
     let words = tokenize(input);
@@ -79,12 +133,42 @@ pub fn parse_with_ignored_raws(
     let mut section_name: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
 
+    let ignored_lower: Vec<String> = ignored_raws.iter().map(|r| r.to_lowercase()).collect();
     let is_ignored = |byte_start: usize, byte_end: usize| {
-        if ignored_starts.contains(&byte_start) {
-            return true;
+        let slice = input[byte_start..byte_end].to_lowercase();
+        ignored_lower.iter().any(|r| r == &slice)
+    };
+    let commit_span = |used: &mut [bool],
+                       removed: &mut [bool],
+                       spans: &mut Vec<TokenSpan>,
+                       start_idx: usize,
+                       token_idx: usize,
+                       end_idx: usize,
+                       kind: TokenKind,
+                       label: String|
+     -> bool {
+        let ignored = is_ignored(words[start_idx].start, words[end_idx].end)
+            || (token_idx != start_idx && is_ignored(words[token_idx].start, words[end_idx].end));
+        if ignored {
+            // Reserve the entire ignored compound span as literal so later passes cannot re-parse sub-tokens.
+            for flag in &mut used[start_idx..=end_idx] {
+                *flag = true;
+            }
+            return false;
         }
-        let slice = &input[byte_start..byte_end];
-        ignored_raws.iter().any(|r| r.eq_ignore_ascii_case(slice))
+        for idx in start_idx..=end_idx {
+            used[idx] = true;
+            removed[idx] = true;
+        }
+        push_span(
+            spans,
+            input,
+            words[start_idx].start,
+            words[end_idx].end,
+            kind,
+            label,
+        );
+        true
     };
 
     // Pass 1: Explicit Deadlines (`prazo ...`, `até ...`, `due ...`, `deadline ...`)
@@ -97,27 +181,19 @@ pub fn parse_with_ignored_raws(
                 && let Some((date, consumed)) = parse_date_at(&words, &used, date_idx, today, true)
             {
                 let end_idx = date_idx + consumed - 1;
-                if is_ignored(words[i].start, words[end_idx].end) {
-                    // Reserve the entire ignored compound span as literal so Pass 4 cannot re-parse sub-tokens.
-                    for flag in &mut used[i..=end_idx] {
-                        *flag = true;
-                    }
-                    i = end_idx + 1;
-                    continue;
-                }
-                for idx in i..=end_idx {
-                    used[idx] = true;
-                    removed[idx] = true;
-                }
-                deadline = Some(date);
-                push_span(
+                let label = format!("Prazo {}", format_short_date(date, today));
+                if commit_span(
+                    &mut used,
+                    &mut removed,
                     &mut spans,
-                    input,
-                    words[i].start,
-                    words[end_idx].end,
+                    i,
+                    i,
+                    end_idx,
                     TokenKind::Deadline,
-                    format!("Prazo {}", format_short_date(date, today)),
-                );
+                    label,
+                ) {
+                    deadline = Some(date);
+                }
                 i = end_idx + 1;
                 continue;
             }
@@ -133,26 +209,18 @@ pub fn parse_with_ignored_raws(
             && let Some((rule, label, consumed)) = parse_recurrence_at(&words, &used, i, today)
         {
             let end_idx = i + consumed - 1;
-            if is_ignored(words[i].start, words[end_idx].end) {
-                for flag in &mut used[i..=end_idx] {
-                    *flag = true;
-                }
-                i = end_idx + 1;
-                continue;
-            }
-            for idx in i..=end_idx {
-                used[idx] = true;
-                removed[idx] = true;
-            }
-            recurrence = Some(rule);
-            push_span(
+            if commit_span(
+                &mut used,
+                &mut removed,
                 &mut spans,
-                input,
-                words[i].start,
-                words[end_idx].end,
+                i,
+                i,
+                end_idx,
                 TokenKind::Recurrence,
                 label,
-            );
+            ) {
+                recurrence = Some(rule);
+            }
             i = end_idx + 1;
             continue;
         }
@@ -281,28 +349,19 @@ pub fn parse_with_ignored_raws(
             let has_date_prep = start_idx < i;
             if let Some((date, consumed)) = parse_date_at(&words, &used, i, today, has_date_prep) {
                 let end_idx = i + consumed - 1;
-                if is_ignored(words[start_idx].start, words[end_idx].end)
-                    || is_ignored(words[i].start, words[end_idx].end)
-                {
-                    for flag in &mut used[start_idx..=end_idx] {
-                        *flag = true;
-                    }
-                    i = end_idx + 1;
-                    continue;
-                }
-                for idx in start_idx..=end_idx {
-                    used[idx] = true;
-                    removed[idx] = true;
-                }
-                planned_date = Some(date);
-                push_span(
+                let label = format_short_date(date, today);
+                if commit_span(
+                    &mut used,
+                    &mut removed,
                     &mut spans,
-                    input,
-                    words[start_idx].start,
-                    words[end_idx].end,
+                    start_idx,
+                    i,
+                    end_idx,
                     TokenKind::PlannedDate,
-                    format_short_date(date, today),
-                );
+                    label,
+                ) {
+                    planned_date = Some(date);
+                }
                 i = end_idx + 1;
                 continue;
             }
@@ -324,28 +383,19 @@ pub fn parse_with_ignored_raws(
                     start_idx = preposition_start(&words, &used, i, &["de", "from"]);
                 }
                 let end_idx = i + consumed - 1;
-                if is_ignored(words[start_idx].start, words[end_idx].end)
-                    || is_ignored(words[i].start, words[end_idx].end)
-                {
-                    for flag in &mut used[start_idx..=end_idx] {
-                        *flag = true;
-                    }
-                    i = end_idx + 1;
-                    continue;
-                }
-                for idx in start_idx..=end_idx {
-                    used[idx] = true;
-                    removed[idx] = true;
-                }
-                time_block = Some(tb);
-                push_span(
+                let label = format_time_block(tb);
+                if commit_span(
+                    &mut used,
+                    &mut removed,
                     &mut spans,
-                    input,
-                    words[start_idx].start,
-                    words[end_idx].end,
+                    start_idx,
+                    i,
+                    end_idx,
                     TokenKind::TimeBlock,
-                    format_time_block(tb),
-                );
+                    label,
+                ) {
+                    time_block = Some(tb);
+                }
                 i = end_idx + 1;
                 continue;
             }
@@ -929,29 +979,33 @@ fn parse_time_block_at(
         ));
     }
 
+    // Spoken range (`das 14h às 16h`, `de 6h às 8h`, `14h até 16h`, `2pm to 4pm`).
+    // Allow low bare start hours (`1h..6h`) only with an explicit range preposition (`de`/`from`/`das`)
+    // or range-only connector (`até`/`to`/`until`) so `Estudar 2h às 14h` stays a duration + 14:00.
+    if idx + 2 < words.len() && !used[idx + 1] && !used[idx + 2] {
+        let conn = normalize_word(words[idx + 1].text);
+        if matches!(conn.as_str(), "as" | "a" | "ate" | "to" | "until") {
+            let allow_low_start = has_time_prep
+                || preposition_start(words, used, idx, &["de", "from"]) < idx
+                || matches!(conn.as_str(), "ate" | "to" | "until");
+            if let Some(start) = parse_clock_minutes(raw, allow_low_start)
+                && let Some(end) = parse_clock_minutes(words[idx + 2].text, true)
+                && end > start
+            {
+                return Some((
+                    TimeBlock {
+                        start_minute: start,
+                        duration_minutes: end - start,
+                    },
+                    3,
+                    true,
+                ));
+            }
+        }
+    }
+
     // Single time (`14h`, `14h30`, `14:30`, `2pm`, `às 2h`) + optional trailing duration
     let start = parse_clock_minutes(raw, has_time_prep)?;
-
-    // Spoken range (`das 14h às 16h`, `14h até 16h`, `2pm to 4pm`)
-    if idx + 2 < words.len()
-        && !used[idx + 1]
-        && !used[idx + 2]
-        && matches!(
-            normalize_word(words[idx + 1].text).as_str(),
-            "as" | "a" | "ate" | "to" | "until"
-        )
-        && let Some(end) = parse_clock_minutes(words[idx + 2].text, true)
-        && end > start
-    {
-        return Some((
-            TimeBlock {
-                start_minute: start,
-                duration_minutes: end - start,
-            },
-            3,
-            true,
-        ));
-    }
 
     let mut consumed = 1;
     let mut duration = 30u16;
@@ -1041,14 +1095,6 @@ fn parse_clock_minutes(raw: &str, allow_low_bare_hour: bool) -> Option<u16> {
 
 fn parse_duration_minutes(raw: &str) -> Option<u16> {
     let s = trim_trailing_punct(raw).trim().to_ascii_lowercase();
-    if let Some(v) = s.strip_suffix("min") {
-        let m: u16 = v.parse().ok()?;
-        return (m > 0 && m <= 1440).then_some(m);
-    }
-    if let Some(v) = s.strip_suffix('m') {
-        let m: u16 = v.parse().ok()?;
-        return (m > 0 && m <= 1440).then_some(m);
-    }
     if let Some(v) = s.strip_suffix("hrs").or_else(|| s.strip_suffix("hr")) {
         let h: u16 = v.parse().ok()?;
         return (h > 0 && h <= 12).then_some(h * 60);
@@ -1061,11 +1107,17 @@ fn parse_duration_minutes(raw: &str) -> Option<u16> {
         let m: u16 = if ms.is_empty() {
             0
         } else {
-            ms.trim_end_matches('m').parse().ok()?
+            let ms = ms
+                .strip_suffix("min")
+                .or_else(|| ms.strip_suffix('m'))
+                .unwrap_or(ms);
+            ms.parse().ok()?
         };
-        if m < 60 {
-            return Some(h * 60 + m);
-        }
+        return (m < 60).then_some(h * 60 + m);
+    }
+    if let Some(v) = s.strip_suffix("min").or_else(|| s.strip_suffix('m')) {
+        let m: u16 = v.parse().ok()?;
+        return (m > 0 && m <= 1440).then_some(m);
     }
     None
 }
@@ -1147,7 +1199,6 @@ mod tests {
         let parsed = parse(
             "Revisar seção 3 amanhã 14h-16h prazo sexta p1 #Mestrado/Dissertação @escrita",
             today,
-            &[],
         );
 
         assert_eq!(parsed.clean_title, "Revisar seção 3");
@@ -1177,11 +1228,11 @@ mod tests {
     #[test]
     fn no_panics_on_extreme_numbers() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
-        let p1 = parse("Tarefa em 99999999 dias", today, &[]);
+        let p1 = parse("Tarefa em 99999999 dias", today);
         assert_eq!(p1.planned_date, None);
-        let p2 = parse("Tarefa a cada 10000 semanas", today, &[]);
+        let p2 = parse("Tarefa a cada 10000 semanas", today);
         assert_eq!(p2.recurrence, None);
-        let p3 = parse("Task every 65000 weeks", today, &[]);
+        let p3 = parse("Task every 65000 weeks", today);
         assert_eq!(p3.recurrence, None);
     }
 
@@ -1189,25 +1240,25 @@ mod tests {
     fn avoids_ptbr_false_positives_and_strips_trailing_punctuation() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
 
-        let p1 = parse("Ter reunião com orientador", today, &[]);
+        let p1 = parse("Ter reunião com orientador", today);
         assert_eq!(p1.planned_date, None);
         assert_eq!(p1.clean_title, "Ter reunião com orientador");
 
-        let p2 = parse("Dom de ensinar", today, &[]);
+        let p2 = parse("Dom de ensinar", today);
         assert_eq!(p2.planned_date, None);
 
-        let p3 = parse("Revisar issue #42", today, &[]);
+        let p3 = parse("Revisar issue #42", today);
         assert_eq!(p3.project_path, None);
         assert_eq!(p3.clean_title, "Revisar issue #42");
 
-        let p4 = parse("Ler 1/2 do capítulo", today, &[]);
+        let p4 = parse("Ler 1/2 do capítulo", today);
         assert_eq!(p4.planned_date, None);
 
-        let p5 = parse("Estudar 2h hoje", today, &[]);
+        let p5 = parse("Estudar 2h hoje", today);
         assert_eq!(p5.time_block, None);
         assert_eq!(p5.planned_date, Some(today));
 
-        let p6 = parse("Comprar pão 14h, #Mercado, @casa,", today, &[]);
+        let p6 = parse("Comprar pão 14h, #Mercado, @casa,", today);
         assert_eq!(p6.project_path, Some(vec!["Mercado".to_string()]));
         assert_eq!(p6.tags, vec!["casa".to_string()]);
         assert_eq!(
@@ -1222,7 +1273,7 @@ mod tests {
     #[test]
     fn monthly_day_31_uses_actual_31st_not_28th() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
-        let parsed = parse("Fechar mês todo dia 31", today, &[]);
+        let parsed = parse("Fechar mês todo dia 31", today);
         assert_eq!(
             parsed.planned_date,
             Some(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap())
@@ -1235,7 +1286,6 @@ mod tests {
         let parsed = parse(
             "Review paper tomorrow 2:30pm for 90m due 15/12 p2 @reading",
             today,
-            &[],
         );
 
         assert_eq!(parsed.clean_title, "Review paper");
@@ -1262,16 +1312,86 @@ mod tests {
     fn respects_ignored_raw_tokens_for_literal_escape() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         let input = "Comprar livro sobre amanhã p2";
-        let escaped = parse_with_ignored_raws(input, today, &[], &["amanhã".to_string()]);
+        let escaped = parse_with_ignored_raws(input, today, &["amanhã".to_string()]);
         assert_eq!(escaped.clean_title, "Comprar livro sobre amanhã");
         assert_eq!(escaped.planned_date, None);
         assert_eq!(escaped.priority, Some(Priority::P2));
     }
 
     #[test]
+    fn ignored_raws_folds_unicode_case_for_portuguese_accents() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let input = "Comprar livro sobre AMANHÃ p2";
+        let escaped = parse_with_ignored_raws(input, today, &["amanhã".to_string()]);
+        assert_eq!(escaped.clean_title, "Comprar livro sobre AMANHÃ");
+        assert_eq!(escaped.planned_date, None);
+        assert_eq!(escaped.priority, Some(Priority::P2));
+    }
+
+    #[test]
+    fn parses_compound_hour_minute_durations() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        for input in [
+            "Reunião 14h por 1h30m",
+            "Reunião 14h por 1h30min",
+            "Reunião 14h por 1h30",
+        ] {
+            let parsed = parse(input, today);
+            assert_eq!(parsed.clean_title, "Reunião", "{input}");
+            assert_eq!(
+                parsed.time_block,
+                Some(TimeBlock {
+                    start_minute: 14 * 60,
+                    duration_minutes: 90
+                }),
+                "{input}"
+            );
+        }
+        assert_eq!(parse_duration_minutes("1h30m"), Some(90));
+        assert_eq!(parse_duration_minutes("1h30min"), Some(90));
+        assert_eq!(parse_duration_minutes("1h90m"), None);
+    }
+
+    #[test]
+    fn parses_spoken_ranges_with_low_start_hours_without_breaking_durations() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let cases = [
+            ("Aula de 6h às 8h", "Aula", 6 * 60, 120),
+            ("Aula de 2h às 4h", "Aula", 2 * 60, 120),
+            ("Aula de 2h a 4h", "Aula", 2 * 60, 120),
+            ("Aula de 2h até 4h", "Aula", 2 * 60, 120),
+            ("Plantão 2h até 6h", "Plantão", 2 * 60, 240),
+            ("Class from 2h to 4h", "Class", 2 * 60, 120),
+        ];
+        for (input, title, start, dur) in cases {
+            let parsed = parse(input, today);
+            assert_eq!(parsed.clean_title, title, "{input}");
+            assert_eq!(
+                parsed.time_block,
+                Some(TimeBlock {
+                    start_minute: start,
+                    duration_minutes: dur
+                }),
+                "{input}"
+            );
+        }
+
+        // Bare duration before `às <hour>` must stay literal and parse only the clock time.
+        let dur_then_time = parse("Estudar 2h às 14h", today);
+        assert_eq!(dur_then_time.clean_title, "Estudar 2h");
+        assert_eq!(
+            dur_then_time.time_block,
+            Some(TimeBlock {
+                start_minute: 14 * 60,
+                duration_minutes: 30
+            })
+        );
+    }
+
+    #[test]
     fn recurrence_weekday_not_overwritten_by_time_block() {
         let tuesday = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
-        let parsed = parse("Ler toda sexta 14h", tuesday, &[]);
+        let parsed = parse("Ler toda sexta 14h", tuesday);
         assert_eq!(parsed.clean_title, "Ler");
         assert_eq!(
             parsed.planned_date,
@@ -1290,8 +1410,7 @@ mod tests {
     fn ignored_compound_deadline_keeps_all_words_literal() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
         let input = "📚 ação prazo amanhã";
-        let escaped =
-            parse_with_ignored_raws(input, today, &[], &["prazo amanhã".to_string()]);
+        let escaped = parse_with_ignored_raws(input, today, &["prazo amanhã".to_string()]);
         assert_eq!(escaped.clean_title, "📚 ação prazo amanhã");
         assert_eq!(escaped.deadline, None);
         assert_eq!(escaped.planned_date, None);
@@ -1303,7 +1422,7 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
         // `amanha` + combining tilde U+0303
         let input = "Estudar amanha\u{0303}";
-        let parsed = parse(input, today, &[]);
+        let parsed = parse(input, today);
         assert_eq!(parsed.clean_title, "Estudar");
         assert_eq!(
             parsed.planned_date,
@@ -1326,15 +1445,15 @@ mod tests {
             ("Aula de 14h a 16h hoje", "Aula"),
         ];
         for (input, title) in cases {
-            assert_eq!(parse(input, today, &[]).clean_title, title, "{input}");
+            assert_eq!(parse(input, today).clean_title, title, "{input}");
         }
         // Prepositions not attached to a recognized date or time stay in the title.
         assert_eq!(
-            parse("Ligar para Ana amanhã", today, &[]).clean_title,
+            parse("Ligar para Ana amanhã", today).clean_title,
             "Ligar para Ana"
         );
         assert_eq!(
-            parse("Aula de 2h hoje", today, &[]).clean_title,
+            parse("Aula de 2h hoje", today).clean_title,
             "Aula de 2h"
         );
     }
@@ -1344,7 +1463,7 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         for input in ["Aula das 14h às 16h", "Aula 14h até 16h", "Class 2pm to 4pm"] {
             assert_eq!(
-                parse(input, today, &[]).time_block,
+                parse(input, today).time_block,
                 Some(TimeBlock {
                     start_minute: 14 * 60,
                     duration_minutes: 120
@@ -1363,7 +1482,7 @@ mod tests {
             "Enviar artigo prazo dia 15/12",
             "Enviar artigo due on 15/12",
         ] {
-            let parsed = parse(input, today, &[]);
+            let parsed = parse(input, today);
             assert_eq!(parsed.clean_title, "Enviar artigo", "{input}");
             assert_eq!(parsed.planned_date, None, "{input}");
             assert_eq!(
@@ -1378,9 +1497,9 @@ mod tests {
     fn escaping_span_with_preposition_keeps_full_text() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         let input = "Reunião às 14h";
-        let raw = parse(input, today, &[]).spans[0].raw.clone();
+        let raw = parse(input, today).spans[0].raw.clone();
         assert_eq!(raw, "às 14h");
-        let escaped = parse_with_ignored_raws(input, today, &[], &[raw]);
+        let escaped = parse_with_ignored_raws(input, today, &[raw]);
         assert_eq!(escaped.clean_title, input);
         assert!(escaped.spans.is_empty());
     }
@@ -1389,10 +1508,10 @@ mod tests {
     fn labels_show_year_when_it_differs_from_today() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         assert_eq!(
-            parse("Viagem 15/01", today, &[]).spans[0].label,
+            parse("Viagem 15/01", today).spans[0].label,
             "15/01/2027"
         );
-        assert_eq!(parse("Viagem 15/12", today, &[]).spans[0].label, "15/12");
+        assert_eq!(parse("Viagem 15/12", today).spans[0].label, "15/12");
     }
 
     #[test]
@@ -1409,13 +1528,13 @@ mod tests {
             "Segunda via do RG",
             "Pedir segunda via",
         ] {
-            let parsed = parse(input, today, &[]);
+            let parsed = parse(input, today);
             assert_eq!(parsed.planned_date, None, "{input}");
             assert_eq!(parsed.clean_title, input, "{input}");
             assert!(parsed.spans.is_empty(), "{input}");
         }
 
-        let via_with_priority = parse("Pedir segunda via p1", today, &[]);
+        let via_with_priority = parse("Pedir segunda via p1", today);
         assert_eq!(via_with_priority.planned_date, None);
         assert_eq!(via_with_priority.priority, Some(Priority::P1));
         assert_eq!(via_with_priority.clean_title, "Pedir segunda via");
@@ -1427,7 +1546,7 @@ mod tests {
                 "Pagar segunda via do boleto",
             ),
         ] {
-            let parsed = parse(input, today, &[]);
+            let parsed = parse(input, today);
             assert_eq!(
                 parsed.planned_date,
                 Some(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap()),
@@ -1449,12 +1568,12 @@ mod tests {
             ("segunda-feira", ""),
             ("Revisar segunda, versão final", "Revisar versão final"),
         ] {
-            let parsed = parse(input, today, &[]);
+            let parsed = parse(input, today);
             assert_eq!(parsed.planned_date, monday, "{input}");
             assert_eq!(parsed.clean_title, expected_title, "{input}");
         }
 
-        let deadline = parse("prazo segunda", today, &[]);
+        let deadline = parse("prazo segunda", today);
         assert_eq!(deadline.deadline, monday);
         assert_eq!(deadline.planned_date, None);
         assert_eq!(deadline.clean_title, "");
@@ -1465,7 +1584,7 @@ mod tests {
             ("Segunda consulta", 28),
             ("Segunda entrega", 28),
         ] {
-            let parsed = parse(input, today, &[]);
+            let parsed = parse(input, today);
             assert_eq!(
                 parsed.planned_date,
                 Some(NaiveDate::from_ymd_opt(2026, 12, expected_day).unwrap()),
@@ -1473,18 +1592,18 @@ mod tests {
             );
         }
 
-        let zoom = parse("Reunião sexta via Zoom", today, &[]);
+        let zoom = parse("Reunião sexta via Zoom", today);
         assert_eq!(
             zoom.planned_date,
             Some(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap())
         );
         assert_eq!(zoom.clean_title, "Reunião via Zoom");
 
-        let meet = parse("Reunião segunda via Meet", today, &[]);
+        let meet = parse("Reunião segunda via Meet", today);
         assert_eq!(meet.planned_date, monday);
         assert_eq!(meet.clean_title, "Reunião via Meet");
 
-        let teams = parse("Call quarta via Teams às 14h", today, &[]);
+        let teams = parse("Call quarta via Teams às 14h", today);
         assert_eq!(
             teams.planned_date,
             Some(NaiveDate::from_ymd_opt(2026, 12, 30).unwrap())
@@ -1498,7 +1617,7 @@ mod tests {
         );
         assert_eq!(teams.clean_title, "Call via Teams");
 
-        let zoom_class = parse("Aula quinta via Zoom 14h", today, &[]);
+        let zoom_class = parse("Aula quinta via Zoom 14h", today);
         assert_eq!(
             zoom_class.planned_date,
             Some(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap())

@@ -8,9 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tasks_core::{
     CheckinHabitInput, CreateCountdownInput, CreateHabitInput, CreateProjectInput,
-    CreateTaskInput, FinishFocusInput, FocusSettings, LogFocusInput, Priority, ScheduleState,
-    StartFocusInput, TaskStore, UpdateCountdownInput, UpdateHabitInput, UpdateProjectInput,
-    UpdateTaskInput,
+    CreateTaskInput, FinishFocusInput, FocusSettings, StartFocusInput, TaskStore,
+    UpdateCountdownInput, UpdateHabitInput, UpdateProjectInput, UpdateTaskInput,
 };
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use uuid::Uuid;
@@ -81,9 +80,82 @@ struct PreviewConfig {
     allowed_hosts: Vec<String>,
 }
 
+fn extract_host(authority: &str) -> Option<String> {
+    let s = authority.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let (ip_str, suffix) = rest.split_once(']')?;
+        let ip: std::net::Ipv6Addr = ip_str.parse().ok()?;
+        if !suffix.is_empty() {
+            let port = suffix.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        return Some(ip.to_string());
+    }
+    if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
+        return Some(ip.to_string());
+    }
+    let host = match s.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            h
+        }
+        None => s,
+    };
+    if host.is_empty()
+        || host.contains(':')
+        || host.contains('[')
+        || host.contains(']')
+        || host.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
 fn is_loopback_bind(bind: &str) -> bool {
-    let host = bind.split(':').next().unwrap_or("");
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    matches!(
+        extract_host(bind).as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1")
+    )
+}
+
+fn push_allowed_host(allowed_hosts: &mut Vec<String>, raw: &str) {
+    if let Some(h) = extract_host(raw)
+        && !matches!(h.as_str(), "0.0.0.0" | "::")
+        && !allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(&h))
+    {
+        allowed_hosts.push(h);
+    }
+}
+
+fn build_allowed_hosts(bind: &str, env_extra: Option<&str>, cli_hosts: &[String]) -> Vec<String> {
+    let mut allowed_hosts = vec!["127.0.0.1".to_string(), "localhost".to_string()];
+    push_allowed_host(&mut allowed_hosts, bind);
+    if let Some(extra) = env_extra {
+        for h in extra.split(',') {
+            push_allowed_host(&mut allowed_hosts, h);
+        }
+    }
+    for h in cli_hosts {
+        push_allowed_host(&mut allowed_hosts, h);
+    }
+    allowed_hosts
+}
+
+fn host_header_is_allowed(host_hdr: &str, allowed_hosts: &[String]) -> bool {
+    let Some(hostname) = extract_host(host_hdr) else {
+        return false;
+    };
+    allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&hostname))
 }
 
 fn main() {
@@ -114,27 +186,11 @@ fn main() {
     // Only auto-inject the token into HTML when bound strictly to loopback.
     // On LAN/Tailscale, the user opens the URL with `#token=<token>` so unauthenticated LAN peers cannot scrape it via `GET /`.
     let loopback = is_loopback_bind(&bind);
-    let mut allowed_hosts = vec!["127.0.0.1".to_string(), "localhost".to_string()];
-    if let Some(h) = bind.split(':').next()
-        && !h.is_empty()
-        && h != "0.0.0.0"
-        && !allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(h))
-    {
-        allowed_hosts.push(h.to_string());
-    }
-    if let Ok(extra) = std::env::var("TASKS_PREVIEW_ALLOWED_HOSTS") {
-        for h in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if !allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
-                allowed_hosts.push(h.to_string());
-            }
-        }
-    }
-    for h in cli.allowed_hosts {
-        let h = h.trim();
-        if !h.is_empty() && !allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
-            allowed_hosts.push(h.to_string());
-        }
-    }
+    let allowed_hosts = build_allowed_hosts(
+        &bind,
+        std::env::var("TASKS_PREVIEW_ALLOWED_HOSTS").ok().as_deref(),
+        &cli.allowed_hosts,
+    );
 
     let store = match TaskStore::open_default() {
         Ok(s) => Arc::new(Mutex::new(s)),
@@ -171,9 +227,11 @@ fn main() {
             "tasks-preview listening on http://{bind}/#token={} (network mode, allowed hosts: {:?})",
             cfg.token, cfg.allowed_hosts
         );
-        if bind.starts_with("0.0.0.0:") && cfg.allowed_hosts.len() <= 2 {
+        if matches!(extract_host(&bind).as_deref(), Some("0.0.0.0" | "::"))
+            && cfg.allowed_hosts.len() <= 2
+        {
             eprintln!(
-                "Aviso: usando 0.0.0.0 sem --allow-host ou TASKS_PREVIEW_ALLOWED_HOSTS; acessos remotos receberão HTTP 421 até autorizar o IP/hostname."
+                "Aviso: usando endereço curinga ({bind}) sem --allow-host ou TASKS_PREVIEW_ALLOWED_HOSTS; acessos remotos receberão HTTP 421 até autorizar o IP/hostname."
             );
         }
     }
@@ -187,10 +245,10 @@ fn main() {
         handles.push(std::thread::spawn(move || {
             while let Ok(req) = server.recv() {
                 if !host_is_allowed(&req, &cfg) {
-                    let _ = req.respond(with_security_headers(json_response(
+                    let _ = req.respond(json_response(
                         421,
                         &json!({ "error": "Host não autorizado" }),
-                    )));
+                    ));
                     continue;
                 }
                 let url = req.url().split('?').next().unwrap_or("/").to_string();
@@ -232,13 +290,8 @@ fn find_header<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
 }
 
 fn host_is_allowed(req: &Request, cfg: &PreviewConfig) -> bool {
-    let Some(host_hdr) = find_header(req, "Host") else {
-        return false;
-    };
-    let hostname = host_hdr.split(':').next().unwrap_or("");
-    cfg.allowed_hosts
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(hostname))
+    find_header(req, "Host")
+        .is_some_and(|host_hdr| host_header_is_allowed(host_hdr, &cfg.allowed_hosts))
 }
 
 fn origin_matches_host(req: &Request) -> bool {
@@ -395,17 +448,9 @@ fn handle_api(store: &Mutex<TaskStore>, cfg: &PreviewConfig, cmd: &str, mut req:
 struct QuickAddArgs {
     text: String,
     #[serde(default)]
-    ignored_starts: Vec<usize>,
-    #[serde(default)]
     ignored_raws: Vec<String>,
-    #[serde(default)]
-    create_missing_projects: bool,
-    default_schedule_state: Option<ScheduleState>,
-    default_planned_date: Option<NaiveDate>,
-    default_project_id: Option<String>,
-    default_area_id: Option<String>,
-    default_section_id: Option<String>,
-    default_priority: Option<Priority>,
+    #[serde(flatten)]
+    defaults: tasks_nlp::QuickAddDefaults,
 }
 
 fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<Value, String> {
@@ -414,20 +459,13 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
 
     if cmd == "parse_quick_input" {
         let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-        let ignored_starts: Vec<usize> = args
-            .get("ignoredStarts")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let ignored_raws: Vec<String> = args
-            .get("ignoredRaws")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+        let ignored_raws: Vec<String> = match args.get("ignoredRaws") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
+        };
         return Ok(json!(tasks_nlp::parse_with_ignored_raws(
             text,
             today,
-            &ignored_starts,
             &ignored_raws
         )));
     }
@@ -435,54 +473,15 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
     if cmd == "quick_add_task" {
         let qa: QuickAddArgs =
             serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
-        let parsed = tasks_nlp::parse_with_ignored_raws(
-            &qa.text,
-            today,
-            &qa.ignored_starts,
-            &qa.ignored_raws,
-        );
+        let parsed = tasks_nlp::parse_with_ignored_raws(&qa.text, today, &qa.ignored_raws);
         let store = store_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let title = if parsed.clean_title.trim().is_empty() {
-            qa.text.trim().to_string()
-        } else {
-            parsed.clean_title.clone()
-        };
-        let planned_date = parsed.planned_date.or(qa.default_planned_date);
-        let schedule_state = if planned_date.is_some() {
-            Some(ScheduleState::Scheduled)
-        } else {
-            qa.default_schedule_state
-        };
-
-        let task = store
-            .quick_add_resolved(
-                title,
-                parsed.priority.or(qa.default_priority).unwrap_or(Priority::P4),
-                schedule_state,
-                planned_date,
-                parsed.time_block,
-                parsed.deadline,
-                parsed.recurrence,
-                parsed.project_path.as_deref(),
-                parsed.section_name.as_deref(),
-                qa.create_missing_projects,
-                qa.default_project_id,
-                qa.default_area_id,
-                qa.default_section_id,
-                parsed.tags,
-            )
-            .map_err(map_err)?;
+        let task =
+            tasks_nlp::quick_add_parsed(&store, &qa.text, &parsed, qa.defaults).map_err(map_err)?;
         return Ok(json!(task));
     }
 
     let store = store_mutex.lock().unwrap_or_else(|e| e.into_inner());
     match cmd {
-        "get_bootstrap" => Ok(json!({
-            "today": store.get_today(today).map_err(map_err)?,
-            "structure": store.get_structure().map_err(map_err)?,
-            "counts": store.get_sidebar_counts(today).map_err(map_err)?,
-            "db_path": tasks_core::default_db_path().map(|p| p.display().to_string()).unwrap_or_default(),
-        })),
         "get_today" => Ok(json!(store.get_today(today).map_err(map_err)?)),
         "get_structure" => Ok(json!(store.get_structure().map_err(map_err)?)),
         "get_sidebar_counts" => Ok(json!(store.get_sidebar_counts(today).map_err(map_err)?)),
@@ -493,26 +492,11 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
                 .get("includeCompleted")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let tasks = match view {
-                "inbox" => store.list_inbox().map_err(map_err)?,
-                "upcoming" => store.list_upcoming(today).map_err(map_err)?,
-                "anytime" => store.list_anytime().map_err(map_err)?,
-                "open" => store.list_open_tasks().map_err(map_err)?,
-                "someday" => store.list_someday().map_err(map_err)?,
-                "logbook" => store.list_logbook(100).map_err(map_err)?,
-                "project" => store
-                    .list_by_project(id.ok_or("project_id ausente")?, include_completed)
-                    .map_err(map_err)?,
-                "area" => store
-                    .list_by_area(id.ok_or("area_id ausente")?)
-                    .map_err(map_err)?,
-                "tag" => store
-                    .list_by_tag(id.ok_or("tag ausente")?)
-                    .map_err(map_err)?,
-                "search" => store.search_tasks(id.unwrap_or_default()).map_err(map_err)?,
-                other => return Err(format!("Visão desconhecida: {other}")),
-            };
-            Ok(json!(tasks))
+            Ok(json!(
+                store
+                    .list_tasks_by_view(view, id, include_completed, today)
+                    .map_err(map_err)?
+            ))
         }
         "get_eisenhower" => Ok(json!(store.get_eisenhower_matrix().map_err(map_err)?)),
         "list_trash" => Ok(json!(store.list_trash().map_err(map_err)?)),
@@ -774,12 +758,6 @@ fn dispatch(store_mutex: &Mutex<TaskStore>, cmd: &str, args: &Value) -> Result<V
                     .map_err(|e| e.to_string())?;
             Ok(json!(store.finish_focus_session(input, today).map_err(map_err)?))
         }
-        "log_focus_session" => {
-            let input: LogFocusInput =
-                serde_json::from_value(args.get("input").cloned().unwrap_or_default())
-                    .map_err(|e| e.to_string())?;
-            Ok(json!(store.log_focus_session(input, today).map_err(map_err)?))
-        }
         "list_countdowns" => Ok(json!(store.list_countdowns(today).map_err(map_err)?)),
         "create_countdown" => {
             let input: CreateCountdownInput =
@@ -1003,5 +981,82 @@ mod tests {
         assert_eq!(tasks.as_array().unwrap().len(), 1);
         assert_eq!(tasks[0]["id"], task_id);
         assert_eq!(tasks[0]["status"], "open");
+    }
+
+    #[test]
+    fn ipv6_loopback_and_host_allowlist_are_validated_strictly() {
+        assert!(is_loopback_bind("127.0.0.1:1421"));
+        assert!(is_loopback_bind("localhost:1421"));
+        assert!(is_loopback_bind("[::1]:1421"));
+        assert!(!is_loopback_bind("[::]:1421"));
+        assert!(!is_loopback_bind("[fd7a::1]:1421"));
+
+        let loopback_hosts = build_allowed_hosts("[::1]:1421", None, &[]);
+        assert!(host_header_is_allowed("[::1]:1421", &loopback_hosts));
+        assert!(host_header_is_allowed("[0:0::1]:1421", &loopback_hosts));
+        assert!(!host_header_is_allowed("[attacker.example]:1421", &loopback_hosts));
+        assert!(!host_header_is_allowed("[fd7a::2]:1421", &loopback_hosts));
+
+        let wildcard_hosts = build_allowed_hosts("[::]:1421", None, &[]);
+        assert_eq!(wildcard_hosts, vec!["127.0.0.1", "localhost"]);
+        assert!(!host_header_is_allowed("[::]:1421", &wildcard_hosts));
+        assert!(!host_header_is_allowed("[fd7a::1]:1421", &wildcard_hosts));
+
+        let explicit_hosts =
+            build_allowed_hosts("0.0.0.0:1421", Some("[fd7a::1]"), &["::1".to_string()]);
+        assert!(host_header_is_allowed("[::1]:1421", &explicit_hosts));
+        assert!(host_header_is_allowed("[fd7a::1]:1421", &explicit_hosts));
+        assert!(!host_header_is_allowed("[fd7a::2]:1421", &explicit_hosts));
+        assert!(!host_header_is_allowed("[::1]:badport", &explicit_hosts));
+    }
+
+    #[test]
+    fn json_response_applies_security_headers_once() {
+        let resp = json_response(421, &json!({ "error": "Host não autorizado" }));
+        let xfo_count = resp
+            .headers()
+            .iter()
+            .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case("X-Frame-Options"))
+            .count();
+        let xcto_count = resp
+            .headers()
+            .iter()
+            .filter(|h| {
+                h.field
+                    .as_str()
+                    .as_str()
+                    .eq_ignore_ascii_case("X-Content-Type-Options")
+            })
+            .count();
+        assert_eq!(xfo_count, 1);
+        assert_eq!(xcto_count, 1);
+    }
+
+    #[test]
+    fn parse_quick_input_rejects_malformed_ignored_raws() {
+        let store = Mutex::new(TaskStore::open_in_memory().unwrap());
+        assert!(
+            dispatch(
+                &store,
+                "parse_quick_input",
+                &json!({ "text": "Comprar amanhã", "ignoredRaws": "amanhã" }),
+            )
+            .is_err()
+        );
+        assert!(
+            dispatch(
+                &store,
+                "parse_quick_input",
+                &json!({ "text": "Comprar amanhã", "ignoredRaws": [123] }),
+            )
+            .is_err()
+        );
+        let ok = dispatch(
+            &store,
+            "parse_quick_input",
+            &json!({ "text": "Comprar amanhã", "ignoredRaws": null }),
+        )
+        .unwrap();
+        assert!(ok["planned_date"].is_string());
     }
 }

@@ -2,17 +2,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{Local, NaiveDate};
-use serde::Serialize;
 use tasks_core::{
     Area, CheckinHabitInput, ChecklistItem, CompleteTaskResult, CountdownView,
-    CreateCountdownInput, CreateHabitInput, CreateProjectInput, CreateTaskInput, EisenhowerMatrix,
+    CreateCountdownInput, CreateHabitInput, CreateProjectInput, EisenhowerMatrix,
     FinishFocusInput, FinishFocusResult, FocusOverview, FocusSessionView, FocusSettings, Habit,
-    HabitCheckin, HabitWithStats, LogFocusInput, Priority, Project, ProjectCompletion,
-    ScheduleState, Section, SidebarCounts, StartFocusInput, StructureSummary, Task, TaskStore,
-    TodayView, TrashBundle, UpdateCountdownInput, UpdateHabitInput, UpdateProjectInput,
-    UpdateTaskInput,
+    HabitCheckin, HabitWithStats, Priority, Project, ProjectCompletion, ScheduleState, Section,
+    SidebarCounts, StartFocusInput, StructureSummary, Task, TaskStore, TodayView, TrashBundle,
+    UpdateCountdownInput, UpdateHabitInput, UpdateProjectInput, UpdateTaskInput,
 };
-use tasks_nlp::ParsedInput;
+use tasks_nlp::{ParsedInput, QuickAddDefaults};
 use tauri::{Emitter, State};
 
 struct AppState {
@@ -42,30 +40,6 @@ where
     .map_err(map_err)?
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct BootstrapPayload {
-    today: TodayView,
-    structure: StructureSummary,
-    counts: SidebarCounts,
-    db_path: String,
-}
-
-#[tauri::command]
-async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
-    with_store(state, |store| {
-        let today_date = today_local();
-        Ok(BootstrapPayload {
-            today: store.get_today(today_date).map_err(map_err)?,
-            structure: store.get_structure().map_err(map_err)?,
-            counts: store.get_sidebar_counts(today_date).map_err(map_err)?,
-            db_path: tasks_core::default_db_path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-        })
-    })
-    .await
-}
-
 #[tauri::command]
 async fn get_today(state: State<'_, AppState>) -> Result<TodayView, String> {
     with_store(state, |store| store.get_today(today_local()).map_err(map_err)).await
@@ -92,34 +66,10 @@ async fn list_tasks_by_view(
     include_completed: Option<bool>,
 ) -> Result<Vec<Task>, String> {
     with_store(state, move |store| {
-        let today = today_local();
-        match view.as_str() {
-            "inbox" => store.list_inbox().map_err(map_err),
-            "upcoming" => store.list_upcoming(today).map_err(map_err),
-            "anytime" => store.list_anytime().map_err(map_err),
-            "open" => store.list_open_tasks().map_err(map_err),
-            "someday" => store.list_someday().map_err(map_err),
-            "logbook" => store.list_logbook(100).map_err(map_err),
-            "project" => {
-                let pid = id.ok_or_else(|| "project_id ausente".to_string())?;
-                store
-                    .list_by_project(&pid, include_completed.unwrap_or(false))
-                    .map_err(map_err)
-            }
-            "area" => {
-                let aid = id.ok_or_else(|| "area_id ausente".to_string())?;
-                store.list_by_area(&aid).map_err(map_err)
-            }
-            "tag" => {
-                let tag = id.ok_or_else(|| "tag ausente".to_string())?;
-                store.list_by_tag(&tag).map_err(map_err)
-            }
-            "search" => {
-                let q = id.unwrap_or_default();
-                store.search_tasks(&q).map_err(map_err)
-            }
-            other => Err(format!("Visão desconhecida: {other}")),
-        }
+        let inc = include_completed.unwrap_or(false);
+        store
+            .list_tasks_by_view(&view, id.as_deref(), inc, today_local())
+            .map_err(map_err)
     })
     .await
 }
@@ -138,17 +88,8 @@ async fn list_trash(state: State<'_, AppState>) -> Result<TrashBundle, String> {
 }
 
 #[tauri::command]
-async fn parse_quick_input(
-    text: String,
-    ignored_starts: Option<Vec<usize>>,
-    ignored_raws: Option<Vec<String>>,
-) -> ParsedInput {
-    tasks_nlp::parse_with_ignored_raws(
-        &text,
-        today_local(),
-        &ignored_starts.unwrap_or_default(),
-        &ignored_raws.unwrap_or_default(),
-    )
+async fn parse_quick_input(text: String, ignored_raws: Option<Vec<String>>) -> ParsedInput {
+    tasks_nlp::parse_with_ignored_raws(&text, today_local(), &ignored_raws.unwrap_or_default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,7 +97,6 @@ async fn parse_quick_input(
 async fn quick_add_task(
     state: State<'_, AppState>,
     text: String,
-    ignored_starts: Option<Vec<usize>>,
     ignored_raws: Option<Vec<String>>,
     create_missing_projects: Option<bool>,
     default_schedule_state: Option<ScheduleState>,
@@ -170,50 +110,22 @@ async fn quick_add_task(
     let parsed = tasks_nlp::parse_with_ignored_raws(
         &text,
         today_local(),
-        &ignored_starts.unwrap_or_default(),
         &ignored_raws.unwrap_or_default(),
     );
-    let create_missing = create_missing_projects.unwrap_or(false);
+    let defaults = QuickAddDefaults {
+        create_missing_projects: create_missing_projects.unwrap_or(false),
+        default_schedule_state,
+        default_planned_date,
+        default_project_id,
+        default_area_id,
+        default_section_id,
+        default_priority,
+    };
 
     with_store(state, move |store| {
-        let title = if parsed.clean_title.trim().is_empty() {
-            text.trim().to_string()
-        } else {
-            parsed.clean_title.clone()
-        };
-
-        let planned_date = parsed.planned_date.or(default_planned_date);
-        let schedule_state = if planned_date.is_some() {
-            Some(ScheduleState::Scheduled)
-        } else {
-            default_schedule_state
-        };
-
-        store
-            .quick_add_resolved(
-                title,
-                parsed.priority.or(default_priority).unwrap_or(Priority::P4),
-                schedule_state,
-                planned_date,
-                parsed.time_block,
-                parsed.deadline,
-                parsed.recurrence,
-                parsed.project_path.as_deref(),
-                parsed.section_name.as_deref(),
-                create_missing,
-                default_project_id,
-                default_area_id,
-                default_section_id,
-                parsed.tags,
-            )
-            .map_err(map_err)
+        tasks_nlp::quick_add_parsed(store, &text, &parsed, defaults).map_err(map_err)
     })
     .await
-}
-
-#[tauri::command]
-async fn create_task(state: State<'_, AppState>, input: CreateTaskInput) -> Result<Task, String> {
-    with_store(state, move |store| store.create_task(input).map_err(map_err)).await
 }
 
 #[tauri::command]
@@ -655,19 +567,6 @@ async fn finish_focus_session(
     .await
 }
 
-#[tauri::command]
-async fn log_focus_session(
-    state: State<'_, AppState>,
-    input: LogFocusInput,
-) -> Result<FinishFocusResult, String> {
-    with_store(state, move |store| {
-        store
-            .log_focus_session(input, today_local())
-            .map_err(map_err)
-    })
-    .await
-}
-
 // Phase 2: Countdowns
 #[tauri::command]
 async fn list_countdowns(state: State<'_, AppState>) -> Result<Vec<CountdownView>, String> {
@@ -748,7 +647,27 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                let Ok(watch_store) = TaskStore::open_default() else {
+                let mut watch_store = None;
+                for attempt in 1..=5 {
+                    match TaskStore::open_default() {
+                        Ok(s) => {
+                            watch_store = Some(s);
+                            break;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "Tasks: falha ao abrir conexão do observador (tentativa {attempt}/5): {err}"
+                            );
+                            if attempt < 5 {
+                                std::thread::sleep(Duration::from_millis(250 * attempt));
+                            }
+                        }
+                    }
+                }
+                let Some(watch_store) = watch_store else {
+                    eprintln!(
+                        "Tasks: observador de alterações do banco desativado após 5 tentativas."
+                    );
                     return;
                 };
                 let mut last_rev = watch_store.db_revision().unwrap_or((0, 0));
@@ -765,7 +684,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_bootstrap,
             get_today,
             get_structure,
             get_sidebar_counts,
@@ -774,7 +692,6 @@ pub fn run() {
             list_trash,
             parse_quick_input,
             quick_add_task,
-            create_task,
             update_task,
             complete_task,
             reopen_task,
@@ -822,7 +739,6 @@ pub fn run() {
             pause_focus_session,
             resume_focus_session,
             finish_focus_session,
-            log_focus_session,
             list_countdowns,
             create_countdown,
             update_countdown,

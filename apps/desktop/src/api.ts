@@ -2,7 +2,6 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Area,
-  BootstrapPayload,
   CheckinStatus,
   ChecklistItem,
   CountdownDirection,
@@ -72,15 +71,28 @@ async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise
     headers,
     body: JSON.stringify(args),
   });
-  const data = await resp.json();
+  const text = await resp.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (resp.ok) {
+        throw new Error(`Resposta JSON inválida em /api/${cmd} (HTTP ${resp.status})`);
+      }
+    }
+  }
   if (!resp.ok) {
-    throw new Error(data?.error ?? `HTTP ${resp.status}`);
+    const errMsg =
+      data && typeof data === "object" && "error" in data && typeof data.error === "string"
+        ? data.error
+        : `HTTP ${resp.status}`;
+    throw new Error(errMsg);
   }
   return data as T;
 }
 
 export const api = {
-  getBootstrap: () => call<BootstrapPayload>("get_bootstrap"),
   getToday: () => call<TodayView>("get_today"),
   getStructure: () => call<StructureSummary>("get_structure"),
   getSidebarCounts: () => call<SidebarCounts>("get_sidebar_counts"),
@@ -100,7 +112,7 @@ export const api = {
   listTrash: () => call<TrashBundle>("list_trash"),
 
   parseQuickInput: (text: string, ignoredRaws: string[]) =>
-    call<ParsedInput>("parse_quick_input", { text, ignoredStarts: [], ignoredRaws }),
+    call<ParsedInput>("parse_quick_input", { text, ignoredRaws }),
 
   quickAddTask: (params: {
     text: string;
@@ -115,7 +127,6 @@ export const api = {
   }) =>
     call<Task>("quick_add_task", {
       text: params.text,
-      ignoredStarts: [],
       ignoredRaws: params.ignoredRaws,
       createMissingProjects: params.createMissingProjects ?? false,
       defaultScheduleState: params.defaultScheduleState ?? null,
@@ -247,13 +258,6 @@ export const api = {
     completed: boolean;
     notes?: string | null;
   }) => call<FinishFocusResult>("finish_focus_session", { input }),
-  logFocusSession: (input: {
-    mode: FocusMode;
-    duration_minutes: number;
-    task_id?: string | null;
-    habit_id?: string | null;
-    notes?: string;
-  }) => call<FinishFocusResult>("log_focus_session", { input }),
 
   // Phase 2: Countdowns
   listCountdowns: () => call<CountdownView[]>("list_countdowns"),

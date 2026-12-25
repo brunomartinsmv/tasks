@@ -57,6 +57,8 @@ export const QuickAdd: React.FC<QuickAddProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   useEffect(() => {
     if (autoFocus) {
@@ -68,7 +70,7 @@ export const QuickAdd: React.FC<QuickAddProps> = ({
     if (!text.trim()) {
       setParsed(null);
       if (ignoredRaws.length > 0) setIgnoredRaws([]);
-      if (allowCreateProject) setAllowCreateProject(false);
+      setAllowCreateProject(false);
       return;
     }
     let active = true;
@@ -77,11 +79,16 @@ export const QuickAdd: React.FC<QuickAddProps> = ({
       .then((res) => {
         if (active) setParsed(res);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (active) {
+          setParsed(null);
+          onErrorRef.current?.(String(err));
+        }
+      });
     return () => {
       active = false;
     };
-  }, [text, ignoredRaws, allowCreateProject]);
+  }, [text, ignoredRaws]);
 
   const syncScroll = () => {
     if (backdropRef.current && inputRef.current) {
@@ -101,8 +108,10 @@ export const QuickAdd: React.FC<QuickAddProps> = ({
     inputRef.current?.focus();
   };
 
+  const activeParsed = parsed && parsed.raw === text ? parsed : null;
+
   // Detect whether the `#Project` path in parsed text is new (does not exist yet)
-  const parsedProjectPath = parsed?.project_path ?? null;
+  const parsedProjectPath = activeParsed?.project_path ?? null;
   const projectIsMissing = (() => {
     if (!parsedProjectPath || parsedProjectPath.length === 0) return false;
     if (existingProjects.length === 0) return true;
@@ -150,12 +159,12 @@ export const QuickAdd: React.FC<QuickAddProps> = ({
   };
 
   const renderHighlightedBackdrop = () => {
-    if (!parsed || parsed.spans.length === 0) {
+    if (!activeParsed || activeParsed.spans.length === 0) {
       return <span>{text}</span>;
     }
     const nodes: React.ReactNode[] = [];
     let cursor = 0;
-    for (const span of parsed.spans) {
+    for (const span of activeParsed.spans) {
       if (span.utf16_start > cursor) {
         nodes.push(<span key={`t-${cursor}`}>{text.slice(cursor, span.utf16_start)}</span>);
       }
@@ -182,7 +191,7 @@ export const QuickAdd: React.FC<QuickAddProps> = ({
   };
 
   const showFooter =
-    (parsed && parsed.spans.length > 0) || ignoredRaws.length > 0 || projectIsMissing;
+    (activeParsed && activeParsed.spans.length > 0) || ignoredRaws.length > 0 || projectIsMissing;
 
   return (
     <form
@@ -262,7 +271,7 @@ export const QuickAdd: React.FC<QuickAddProps> = ({
           className="flex flex-wrap items-center gap-1.5 px-3 pb-2 pt-1.5 border-t"
           style={{ borderColor: "var(--hairline)" }}
         >
-          {parsed?.spans.map((span) => {
+          {activeParsed?.spans.map((span) => {
             const st = tokenStyle[span.kind];
             return (
               <button

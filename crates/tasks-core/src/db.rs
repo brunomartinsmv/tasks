@@ -46,10 +46,10 @@ pub fn open_in_memory() -> DomainResult<Connection> {
 fn configure_and_migrate(conn: &Connection) -> DomainResult<()> {
     conn.execute_batch(
         "
+        PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 5000;
         ",
     )?;
 
@@ -182,26 +182,110 @@ fn migrate_v4_to_v5(conn: &Connection) -> DomainResult<()> {
         ",
     )?;
 
-    // Backfill `spawned_next_id` on pre-v4 completed recurring tasks when a single unambiguous successor exists.
-    conn.execute(
-        "UPDATE tasks
-         SET spawned_next_id = (
-             SELECT succ.id
-             FROM tasks AS succ
-             WHERE succ.id != tasks.id
-               AND succ.title = tasks.title
-               AND succ.recurrence_json = tasks.recurrence_json
-               AND COALESCE(succ.project_id, '') = COALESCE(tasks.project_id, '')
-               AND COALESCE(succ.area_id, '') = COALESCE(tasks.area_id, '')
-               AND succ.created_at >= COALESCE(tasks.completed_at, tasks.updated_at)
-             ORDER BY succ.created_at ASC
-             LIMIT 1
-         )
-         WHERE status = 'completed'
-           AND recurrence_json IS NOT NULL
-           AND spawned_next_id IS NULL",
-        [],
-    )?;
+    // Backfill `spawned_next_id` on pre-v4 completed recurring tasks strictly 1-to-1 when a unique
+    // latest completed predecessor exists for a candidate successor in the same recurrence series.
+    let mut existing_claimed = std::collections::HashSet::<String>::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT spawned_next_id FROM tasks WHERE spawned_next_id IS NOT NULL",
+        )?;
+        for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            existing_claimed.insert(id?);
+        }
+    }
+
+    type SeriesKey = (String, String, String, String);
+    let mut completed_by_series: std::collections::HashMap<
+        SeriesKey,
+        Vec<(String, String, bool)>,
+    > = std::collections::HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, title, recurrence_json, COALESCE(project_id, ''), COALESCE(area_id, ''),
+                    COALESCE(completed_at, updated_at), spawned_next_id IS NOT NULL
+             FROM tasks
+             WHERE status = 'completed' AND recurrence_json IS NOT NULL",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ),
+                r.get::<_, String>(5)?,
+                r.get::<_, bool>(6)?,
+            ))
+        })? {
+            let (id, key, comp_ts, already_linked) = row?;
+            completed_by_series
+                .entry(key)
+                .or_default()
+                .push((id, comp_ts, already_linked));
+        }
+    }
+
+    let mut candidates: Vec<(String, SeriesKey, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, title, recurrence_json, COALESCE(project_id, ''), COALESCE(area_id, ''), created_at
+             FROM tasks
+             WHERE recurrence_json IS NOT NULL
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ),
+                r.get::<_, String>(5)?,
+            ))
+        })? {
+            candidates.push(row?);
+        }
+    }
+
+    for (succ_id, key, succ_created) in candidates {
+        if existing_claimed.contains(&succ_id) {
+            continue;
+        }
+        let Some(series) = completed_by_series.get_mut(&key) else {
+            continue;
+        };
+        let max_comp = series
+            .iter()
+            .filter(|(cid, comp_ts, _)| cid != &succ_id && comp_ts <= &succ_created)
+            .map(|(_, comp_ts, _)| comp_ts.as_str())
+            .max()
+            .map(str::to_string);
+        let Some(max_ts) = max_comp else {
+            continue;
+        };
+        let matching_indices: Vec<usize> = series
+            .iter()
+            .enumerate()
+            .filter(|(_, (cid, comp_ts, _))| cid != &succ_id && comp_ts == &max_ts)
+            .map(|(idx, _)| idx)
+            .collect();
+        if matching_indices.len() == 1 {
+            let idx = matching_indices[0];
+            if !series[idx].2 {
+                let pred_id = series[idx].0.clone();
+                conn.execute(
+                    "UPDATE tasks SET spawned_next_id = ?1 WHERE id = ?2 AND spawned_next_id IS NULL",
+                    rusqlite::params![succ_id, pred_id],
+                )?;
+                series[idx].2 = true;
+                existing_claimed.insert(succ_id);
+            }
+        }
+    }
 
     conn.execute(
         "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
@@ -371,3 +455,65 @@ CREATE INDEX IF NOT EXISTS idx_focus_sessions_started ON focus_sessions(started_
 CREATE INDEX IF NOT EXISTS idx_focus_sessions_status ON focus_sessions(status);
 CREATE INDEX IF NOT EXISTS idx_countdowns_deleted ON countdowns(deleted_at, pinned);
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_v4_to_v5_links_successors_one_to_one_without_sharing() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_and_migrate(&conn).unwrap();
+        conn.execute_batch(
+            "UPDATE meta SET value = '4' WHERE key = 'schema_version';
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+
+        let rec = r#"{"kind":"daily"}"#;
+        // Two independent completed recurring tasks of the same series where a1's original
+        // successor was purged, while a2 completed later and spawned s1.
+        for (id, status, created, completed) in [
+            ("a1", "completed", "2026-11-30T08:00:00Z", Some("2026-12-01T10:00:00Z")),
+            ("a2", "completed", "2026-11-30T09:00:00Z", Some("2026-12-02T10:00:00Z")),
+            ("s1", "open", "2026-12-02T10:00:01Z", None),
+        ] {
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, recurrence_json, created_at, updated_at, completed_at)
+                 VALUES (?1, 'Beber água', ?2, ?3, ?4, ?4, ?5)",
+                rusqlite::params![id, status, rec, created, completed],
+            )
+            .unwrap();
+        }
+
+        // Normal linear recurring chain c1 -> c2 -> c3 in a distinct series.
+        for (id, status, created, completed) in [
+            ("c1", "completed", "2026-12-01T08:00:00Z", Some("2026-12-01T10:00:00Z")),
+            ("c2", "completed", "2026-12-01T10:00:00Z", Some("2026-12-02T10:00:00Z")),
+            ("c3", "open", "2026-12-02T10:00:00Z", None),
+        ] {
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, recurrence_json, created_at, updated_at, completed_at)
+                 VALUES (?1, 'Regar plantas', ?2, ?3, ?4, ?4, ?5)",
+                rusqlite::params![id, status, rec, created, completed],
+            )
+            .unwrap();
+        }
+
+        configure_and_migrate(&conn).unwrap();
+
+        let spawned = |id: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT spawned_next_id FROM tasks WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(spawned("a1"), None);
+        assert_eq!(spawned("a2").as_deref(), Some("s1"));
+        assert_eq!(spawned("c1").as_deref(), Some("c2"));
+        assert_eq!(spawned("c2").as_deref(), Some("c3"));
+    }
+}

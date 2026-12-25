@@ -56,8 +56,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, []);
 
   useEffect(() => {
-    if (activeView.kind !== "search") setSearchText("");
-  }, [activeView.kind]);
+    if (activeView.kind !== "search") {
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
+      }
+      setSearchText("");
+    }
+  }, [activeView]);
 
   const isSelected = (kind: ActiveView["kind"], id?: string) => {
     if (activeView.kind !== kind) return false;

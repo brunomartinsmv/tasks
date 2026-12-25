@@ -146,13 +146,6 @@ export interface TrashBundle {
   countdowns: Countdown[];
 }
 
-export interface BootstrapPayload {
-  today: TodayView;
-  structure: StructureSummary;
-  counts: SidebarCounts;
-  db_path: string;
-}
-
 export type TokenKind =
   | "planned_date"
   | "time_block"
