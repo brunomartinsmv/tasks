@@ -6,22 +6,19 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check:
-    name: Rust & Frontend Checks
+  frontend:
+    name: Frontend build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Tauri Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libssl-dev \
-            pkg-config
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -30,6 +27,46 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
+      - name: Build frontend
+        working-directory: apps/desktop
+        run: |
+          npm ci --no-audit --no-fund --prefer-offline
+          npm run build
+
+  rust-tests:
+    name: Rust workspace tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: ci-tests
+
+      # tasks-desktop não tem testes Rust próprios; excluir evita instalar WebKit2GTK neste job.
+      - name: Workspace tests
+        run: cargo test --workspace --exclude tasks-desktop
+
+  rust-clippy:
+    name: Rust clippy & desktop check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            pkg-config
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -37,18 +74,32 @@ jobs:
 
       - name: Cache Cargo
         uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: ci-clippy
 
-      - name: Build frontend
-        working-directory: apps/desktop
+      # tauri::generate_context!() exige que frontendDist exista com ao menos um arquivo em custom-protocol.
+      - name: Prepare stub frontendDist
         run: |
-          npm ci
-          npm run build
+          mkdir -p apps/desktop/dist
+          printf '<!doctype html><html><body></body></html>\n' > apps/desktop/dist/index.html
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Workspace tests
-        run: cargo test --workspace
-
       - name: Check desktop custom-protocol
         run: cargo check -p tasks-desktop --features custom-protocol
+
+  check:
+    name: Rust & Frontend Checks
+    runs-on: ubuntu-latest
+    needs: [frontend, rust-tests, rust-clippy]
+    if: always()
+    steps:
+      - name: Verify all required checks passed
+        run: |
+          if [ "${{ needs.frontend.result }}" != "success" ] || \
+             [ "${{ needs.rust-tests.result }}" != "success" ] || \
+             [ "${{ needs.rust-clippy.result }}" != "success" ]; then
+            echo "Checks failed: frontend=${{ needs.frontend.result }}, rust-tests=${{ needs.rust-tests.result }}, rust-clippy=${{ needs.rust-clippy.result }}"
+            exit 1
+          fi
